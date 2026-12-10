@@ -264,7 +264,10 @@ async function spotifyWebApiGet<T>(
   endpoint: string,
 ): Promise<{ status: number; data: T | null; errorText?: string }> {
   try {
-    const resp = await fetch(`https://api.spotify.com/v1${endpoint}`, {
+    const url = endpoint.startsWith('https://api.spotify.com/')
+      ? endpoint
+      : `https://api.spotify.com/v1${endpoint}`;
+    const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) {
@@ -535,13 +538,38 @@ export async function fetchSpotifyPlaylistById(
     description?: string;
     images?: Array<{ url?: string }>;
     owner?: { display_name?: string };
-    tracks?: { total?: number; items?: Array<{ track?: RawSpotifyTrack }> };
+    tracks?: {
+      total?: number;
+      next?: string | null;
+      items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
+    };
   }>(token, `/playlists/${encodeURIComponent(id)}`);
 
   if (!res.data?.id) return null;
-  const tracks = (res.data.tracks?.items ?? [])
-    .map((item) => normalizeSpotifyTrack(item.track))
-    .filter((t): t is SpotifyTrack => Boolean(t));
+
+  const tracks: SpotifyTrack[] = [];
+  const collect = (
+    items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>,
+  ) => {
+    for (const entry of items ?? []) {
+      const t = normalizeSpotifyTrack(entry.track ?? entry.item);
+      if (t) tracks.push(t);
+    }
+  };
+
+  collect(res.data.tracks?.items);
+  let nextUrl = res.data.tracks?.next ?? null;
+  let pages = 0;
+  while (nextUrl && pages < 4) {
+    pages++;
+    const page = await spotifyWebApiGet<{
+      next?: string | null;
+      items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
+    }>(token, nextUrl);
+    if (!page.data) break;
+    collect(page.data.items);
+    nextUrl = page.data.next ?? null;
+  }
 
   return {
     id: res.data.id,
@@ -925,13 +953,19 @@ export async function fetchFeaturedPlaylists(): Promise<SpotifyPlaylist[]> {
 }
 
 export async function importPublicSpotifyLink(
-  type: 'playlist' | 'track' | 'album',
-  id: string,
+  type: 'playlist' | 'track' | 'album' | null,
+  id: string | null,
+  rawUrl?: string,
 ): Promise<{ ok: boolean; playlist?: SpotifyPlaylist; error?: string }> {
+  const qs = new URLSearchParams();
+  if (type) qs.set('type', type);
+  if (id) qs.set('id', id);
+  if (rawUrl) qs.set('url', rawUrl);
+
   const backend = await fetchBackendJson<{
     playlist?: SpotifyPlaylist;
     error?: string;
-  }>(`/api/music/spotify-import?type=${type}&id=${id}`);
+  }>(`/api/music/spotify-import?${qs.toString()}`, { credentials: 'include' });
 
   if (backend.available) {
     return backend.ok && backend.data?.playlist
@@ -944,12 +978,25 @@ export async function importPublicSpotifyLink(
         };
   }
 
-  // Static GitHub Pages fallback: use authenticated Spotify PKCE token first, else oEmbed + track search
+  if (!type || !id) {
+    return {
+      ok: false,
+      error:
+        'Paste a full open.spotify.com/playlist/..., /album/..., or /track/... URL when using static GitHub Pages.',
+    };
+  }
+
+  // Static GitHub Pages: use authenticated Spotify PKCE token for exact playlist/album/track tracks
   const token = await getValidPkceToken();
   if (token) {
     if (type === 'playlist') {
       const pl = await fetchSpotifyPlaylistById(id);
-      if (pl) return { ok: true, playlist: pl };
+      if (pl && (pl.tracks?.length ?? 0) > 0) return { ok: true, playlist: pl };
+      return {
+        ok: false,
+        error:
+          'Could not read tracks from this Spotify playlist. Make sure it is public or owned by your Spotify account.',
+      };
     } else if (type === 'album') {
       const albRes = await spotifyWebApiGet<{
         id?: string;
@@ -957,7 +1004,7 @@ export async function importPublicSpotifyLink(
         name?: string;
         images?: Array<{ url?: string }>;
         artists?: Array<{ name?: string }>;
-        tracks?: { items?: RawSpotifyTrack[] };
+        tracks?: { total?: number; next?: string | null; items?: RawSpotifyTrack[] };
       }>(token, `/albums/${encodeURIComponent(id)}`);
       if (albRes.data?.id) {
         const albumArt = albRes.data.images?.[0]?.url;
@@ -965,18 +1012,37 @@ export async function importPublicSpotifyLink(
         const tracks = (albRes.data.tracks?.items ?? [])
           .map((t) => normalizeSpotifyTrack(t, albumName, albumArt))
           .filter((t): t is SpotifyTrack => Boolean(t));
-        return {
-          ok: true,
-          playlist: {
-            id: albRes.data.id,
-            uri: albRes.data.uri || `spotify:album:${albRes.data.id}`,
-            name: albumName,
-            imageUrl: albumArt,
-            trackCount: tracks.length,
-            ownerName: albRes.data.artists?.[0]?.name || 'Spotify',
-            tracks,
-          },
-        };
+
+        let nextUrl = albRes.data.tracks?.next ?? null;
+        let pages = 0;
+        while (nextUrl && pages < 3) {
+          pages++;
+          const page = await spotifyWebApiGet<{
+            next?: string | null;
+            items?: RawSpotifyTrack[];
+          }>(token, nextUrl);
+          if (!page.data) break;
+          for (const item of page.data.items ?? []) {
+            const t = normalizeSpotifyTrack(item, albumName, albumArt);
+            if (t) tracks.push(t);
+          }
+          nextUrl = page.data.next ?? null;
+        }
+
+        if (tracks.length > 0) {
+          return {
+            ok: true,
+            playlist: {
+              id: albRes.data.id,
+              uri: albRes.data.uri || `spotify:album:${albRes.data.id}`,
+              name: albumName,
+              imageUrl: albumArt,
+              trackCount: albRes.data.tracks?.total ?? tracks.length,
+              ownerName: albRes.data.artists?.[0]?.name || 'Spotify',
+              tracks,
+            },
+          };
+        }
       }
     } else if (type === 'track') {
       const trRes = await spotifyWebApiGet<RawSpotifyTrack>(
@@ -1001,43 +1067,11 @@ export async function importPublicSpotifyLink(
     }
   }
 
-  // Anonymous static fallback via Spotify public oEmbed + matching catalog search
-  try {
-    const oembedResp = await fetch(
-      `https://open.spotify.com/oembed?url=${encodeURIComponent(`https://open.spotify.com/${type}/${id}`)}`,
-    );
-    if (!oembedResp.ok) {
-      return {
-        ok: false,
-        error:
-          'Sign in with Spotify Login above to import full private/public Spotify playlists on GitHub Pages.',
-      };
-    }
-    const meta = (await oembedResp.json()) as {
-      title?: string;
-      thumbnail_url?: string;
-    };
-    const title = meta.title || `Spotify ${type}`;
-    const matchingTracks = await searchCatalogTracks(title, 'all');
-    return {
-      ok: true,
-      playlist: {
-        id,
-        uri: `spotify:${type}:${id}`,
-        name: title,
-        description: `Imported Spotify ${type}`,
-        imageUrl: meta.thumbnail_url,
-        trackCount: matchingTracks.length,
-        ownerName: 'Spotify',
-        tracks: matchingTracks,
-      },
-    };
-  } catch {
-    return {
-      ok: false,
-      error: 'Could not import this Spotify link.',
-    };
-  }
+  return {
+    ok: false,
+    error:
+      'Sign in with Spotify Login above to import exact songs from Spotify playlists on GitHub Pages (never guesses random tracks).',
+  };
 }
 
 export async function fetchTrackLyrics(

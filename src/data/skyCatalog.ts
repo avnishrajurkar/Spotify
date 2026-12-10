@@ -84,40 +84,54 @@ export interface ParsedSpotifyLink {
   canonicalUrl: string;
 }
 
+export function extractShortSpotifyUrl(rawInput: string): string | null {
+  const match = rawInput.match(/https?:\/\/(?:spotify\.link|spoti\.fi|spotify\.app\.link)\/[^\s<>"']+/i);
+  return match ? match[0] : null;
+}
+
 export function parseSpotifyLink(rawInput: string): ParsedSpotifyLink | null {
   const trimmed = rawInput.trim();
   if (!trimmed) return null;
 
-  // Handle spotify:track:ID / spotify:playlist:ID / spotify:album:ID
-  const uriMatch = /^spotify:(track|playlist|album):([A-Za-z0-9]{10,40})$/.exec(trimmed);
+  // Handle spotify:track:ID / spotify:playlist:ID / spotify:album:ID anywhere in string
+  const uriMatch = /spotify:(track|playlist|album):([A-Za-z0-9]{10,40})/i.exec(trimmed);
   if (uriMatch) {
-    const [, type, id] = uriMatch;
+    const type = uriMatch[1].toLowerCase() as 'track' | 'playlist' | 'album';
+    const id = uriMatch[2];
     return {
-      type: type as 'track' | 'playlist' | 'album',
+      type,
       id,
       canonicalUrl: `https://open.spotify.com/${type}/${id}`,
     };
   }
 
+  // Extract open.spotify.com URL even if user pasted extra share text around it
+  const urlMatch = trimmed.match(/https?:\/\/open\.spotify\.com\/[^\s<>"']+/i);
+  const candidateUrl = urlMatch ? urlMatch[0] : trimmed;
+
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.hostname !== 'open.spotify.com') {
+    const parsed = new URL(candidateUrl);
+    if (parsed.hostname.toLowerCase() !== 'open.spotify.com') {
       return null;
     }
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    // Support optional locale prefix like /intl-en/track/ID
-    const cleanSegments =
-      segments[0] && segments[0].startsWith('intl-') ? segments.slice(1) : segments;
-    const [type, id] = cleanSegments;
+    const rawSegments = parsed.pathname.split('/').filter(Boolean);
+    let idx = 0;
+    if (rawSegments[idx]?.toLowerCase().startsWith('intl-')) idx++;
+    if (rawSegments[idx]?.toLowerCase() === 'embed') idx++;
+    if (rawSegments[idx]?.toLowerCase() === 'user' && rawSegments[idx + 1]) idx += 2;
+
+    const typeRaw = rawSegments[idx]?.toLowerCase();
+    const id = rawSegments[idx + 1];
+
     if (
-      (type === 'track' || type === 'playlist' || type === 'album') &&
+      (typeRaw === 'track' || typeRaw === 'playlist' || typeRaw === 'album') &&
       id &&
       /^[A-Za-z0-9]{10,40}$/.test(id)
     ) {
       return {
-        type,
+        type: typeRaw,
         id,
-        canonicalUrl: `https://open.spotify.com/${type}/${id}`,
+        canonicalUrl: `https://open.spotify.com/${typeRaw}/${id}`,
       };
     }
   } catch {

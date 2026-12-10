@@ -266,13 +266,182 @@ async function spotifyApiGet<T>(
   accessToken: string,
   endpoint: string,
 ): Promise<T | null> {
-  const resp = await fetch(`https://api.spotify.com/v1${endpoint}`, {
+  const url = endpoint.startsWith('https://api.spotify.com/')
+    ? endpoint
+    : `https://api.spotify.com/v1${endpoint}`;
+  const resp = await fetch(url, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
   });
   if (!resp.ok) return null;
   return (await resp.json()) as T;
+}
+
+async function fetchSpotifyApiPlaylistFull(
+  token: string,
+  id: string,
+): Promise<NormalizedPlaylist | null> {
+  const pl = await spotifyApiGet<{
+    id?: string;
+    uri?: string;
+    name?: string;
+    description?: string;
+    images?: Array<{ url?: string }>;
+    owner?: { display_name?: string };
+    tracks?: {
+      total?: number;
+      next?: string | null;
+      items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
+    };
+  }>(token, `/playlists/${id}`);
+
+  if (!pl || !pl.id) return null;
+
+  const collected: NormalizedTrack[] = [];
+  const collectItems = (
+    items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>,
+  ) => {
+    for (const entry of items ?? []) {
+      const normalized = normalizeSpotifyApiTrack(entry.track ?? entry.item);
+      if (normalized) collected.push(normalized);
+    }
+  };
+
+  collectItems(pl.tracks?.items);
+
+  let nextUrl = pl.tracks?.next ?? null;
+  let pages = 0;
+  while (nextUrl && pages < 4) {
+    pages++;
+    const page = await spotifyApiGet<{
+      next?: string | null;
+      items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
+    }>(token, nextUrl);
+    if (!page) break;
+    collectItems(page.items);
+    nextUrl = page.next ?? null;
+  }
+
+  return {
+    id: pl.id,
+    uri: pl.uri || `spotify:playlist:${pl.id}`,
+    name: pl.name || 'Spotify Playlist',
+    description: pl.description || '',
+    imageUrl: pl.images?.[0]?.url,
+    trackCount: pl.tracks?.total ?? collected.length,
+    ownerName: pl.owner?.display_name || 'Spotify',
+    tracks: collected,
+  };
+}
+
+async function fetchSpotifyApiEntity(
+  token: string,
+  type: 'playlist' | 'track' | 'album',
+  id: string,
+): Promise<NormalizedPlaylist | null> {
+  if (type === 'playlist') {
+    return fetchSpotifyApiPlaylistFull(token, id);
+  }
+  if (type === 'album') {
+    const alb = await spotifyApiGet<{
+      id?: string;
+      uri?: string;
+      name?: string;
+      images?: Array<{ url?: string }>;
+      artists?: Array<{ name?: string }>;
+      tracks?: { total?: number; next?: string | null; items?: RawSpotifyTrack[] };
+    }>(token, `/albums/${id}`);
+    if (!alb?.id) return null;
+    const coverArt = alb.images?.[0]?.url;
+    const albumName = alb.name || 'Spotify Album';
+    const collected: NormalizedTrack[] = (alb.tracks?.items ?? [])
+      .map((t) => normalizeSpotifyApiTrack(t, albumName, coverArt))
+      .filter((t): t is NormalizedTrack => Boolean(t));
+
+    let nextUrl = alb.tracks?.next ?? null;
+    let pages = 0;
+    while (nextUrl && pages < 3) {
+      pages++;
+      const page = await spotifyApiGet<{
+        next?: string | null;
+        items?: RawSpotifyTrack[];
+      }>(token, nextUrl);
+      if (!page) break;
+      for (const item of page.items ?? []) {
+        const normalized = normalizeSpotifyApiTrack(item, albumName, coverArt);
+        if (normalized) collected.push(normalized);
+      }
+      nextUrl = page.next ?? null;
+    }
+
+    return {
+      id: alb.id,
+      uri: alb.uri || `spotify:album:${alb.id}`,
+      name: albumName,
+      description: alb.artists?.map((a) => a.name).filter(Boolean).join(', ') || 'Spotify Album',
+      imageUrl: coverArt,
+      trackCount: alb.tracks?.total ?? collected.length,
+      ownerName: alb.artists?.[0]?.name || 'Spotify',
+      tracks: collected,
+    };
+  }
+
+  const tr = await spotifyApiGet<RawSpotifyTrack>(token, `/tracks/${id}`);
+  const normalized = normalizeSpotifyApiTrack(tr);
+  if (!normalized) return null;
+  return {
+    id: normalized.id,
+    uri: normalized.uri,
+    name: normalized.name,
+    description: normalized.artists.join(', '),
+    imageUrl: normalized.albumArt,
+    trackCount: 1,
+    ownerName: normalized.artists[0] || 'Spotify',
+    tracks: [normalized],
+  };
+}
+
+async function resolveShortSpotifyShareUrl(
+  rawUrl: string,
+): Promise<{ type: 'playlist' | 'track' | 'album'; id: string } | null> {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (!['spotify.link', 'spoti.fi', 'spotify.app.link', 'open.spotify.com'].includes(host)) {
+      return null;
+    }
+    let finalUrl = parsed.href;
+    if (host !== 'open.spotify.com') {
+      const resp = await fetch(parsed.href, {
+        redirect: 'follow',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        },
+      });
+      finalUrl = resp.url || parsed.href;
+    }
+    const target = new URL(finalUrl);
+    if (target.hostname.toLowerCase() !== 'open.spotify.com') return null;
+    const rawSegs = target.pathname.split('/').filter(Boolean);
+    let idx = 0;
+    if (rawSegs[idx]?.toLowerCase().startsWith('intl-')) idx++;
+    if (rawSegs[idx]?.toLowerCase() === 'embed') idx++;
+    if (rawSegs[idx]?.toLowerCase() === 'user' && rawSegs[idx + 1]) idx += 2;
+    const t = rawSegs[idx]?.toLowerCase();
+    const id = rawSegs[idx + 1];
+    if (
+      (t === 'playlist' || t === 'track' || t === 'album') &&
+      id &&
+      SPOTIFY_ID_REGEX.test(id)
+    ) {
+      return { type: t, id };
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 const app = express();
@@ -630,36 +799,9 @@ app.get('/api/spotify/playlist/:id', async (req, res) => {
   const token = await getValidSpotifyAccessToken(sid);
   if (token) {
     try {
-      const pl = await spotifyApiGet<{
-        id?: string;
-        uri?: string;
-        name?: string;
-        description?: string;
-        images?: Array<{ url?: string }>;
-        owner?: { display_name?: string };
-        tracks?: {
-          total?: number;
-          items?: Array<{ track?: RawSpotifyTrack }>;
-        };
-      }>(token, `/playlists/${id}`);
-
-      if (pl && pl.id) {
-        const tracks = (pl.tracks?.items ?? [])
-          .map((item) => normalizeSpotifyApiTrack(item.track))
-          .filter((t): t is NormalizedTrack => Boolean(t));
-
-        res.json({
-          playlist: {
-            id: pl.id,
-            uri: pl.uri || `spotify:playlist:${pl.id}`,
-            name: pl.name || 'Spotify Playlist',
-            description: pl.description || '',
-            imageUrl: pl.images?.[0]?.url,
-            trackCount: pl.tracks?.total ?? tracks.length,
-            ownerName: pl.owner?.display_name || 'Spotify',
-            tracks,
-          },
-        });
+      const playlist = await fetchSpotifyApiPlaylistFull(token, id);
+      if (playlist) {
+        res.json({ playlist });
         return;
       }
     } catch {
@@ -861,27 +1003,48 @@ app.get('/api/music/featured', async (_req, res) => {
 });
 
 app.get('/api/music/spotify-import', async (req, res) => {
-  const rawType = typeof req.query['type'] === 'string' ? req.query['type'] : '';
-  const rawId = typeof req.query['id'] === 'string' ? req.query['id'] : '';
+  let rawType = typeof req.query['type'] === 'string' ? req.query['type'] : '';
+  let rawId = typeof req.query['id'] === 'string' ? req.query['id'] : '';
+  const rawUrl = typeof req.query['url'] === 'string' ? req.query['url'] : '';
+
+  if ((!ALLOWED_SPOTIFY_TYPES.has(rawType) || !SPOTIFY_ID_REGEX.test(rawId)) && rawUrl) {
+    const resolved = await resolveShortSpotifyShareUrl(rawUrl);
+    if (resolved) {
+      rawType = resolved.type;
+      rawId = resolved.id;
+    }
+  }
 
   if (!ALLOWED_SPOTIFY_TYPES.has(rawType) || !SPOTIFY_ID_REGEX.test(rawId)) {
     res.status(400).json({ error: 'Invalid Spotify link type or ID' });
     return;
   }
 
+  const entityType = rawType as 'playlist' | 'track' | 'album';
+
   try {
-    const entity = await fetchSpotifyEmbedEntity(
-      rawType as 'playlist' | 'track' | 'album',
-      rawId,
-    );
-    if (!entity) {
+    // 1. Prefer authenticated Spotify Web API if user is signed in (supports private, personalized, & paginated playlists)
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const token = await getValidSpotifyAccessToken(sid);
+    if (token) {
+      const apiEntity = await fetchSpotifyApiEntity(token, entityType, rawId);
+      if (apiEntity && apiEntity.tracks.length > 0) {
+        res.json({ playlist: apiEntity });
+        return;
+      }
+    }
+
+    // 2. Public Spotify Embed fallback (no auth required)
+    const embedEntity = await fetchSpotifyEmbedEntity(entityType, rawId);
+    if (!embedEntity || embedEntity.tracks.length === 0) {
       res.status(404).json({
-        error:
-          'Could not retrieve tracks for this Spotify link. Make sure the playlist is public.',
+        error: token
+          ? 'Could not read tracks from this Spotify link. Make sure the playlist is public or belongs to your account.'
+          : 'Could not retrieve tracks for this Spotify link. Make sure the playlist is public, or click Spotify Login first for private/personalized mixes.',
       });
       return;
     }
-    res.json({ playlist: entity });
+    res.json({ playlist: embedEntity });
   } catch {
     res.status(500).json({ error: 'Failed to retrieve Spotify playlist tracks' });
   }

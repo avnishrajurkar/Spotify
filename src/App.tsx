@@ -19,6 +19,7 @@ import {
 import { cozyAudioEngine } from './audio/cozyAudioEngine';
 import { AdBlockerPopover } from './components/AdBlockerPopover';
 import { AtmosphereModal } from './components/AtmosphereModal';
+import { CloudCompanion } from './components/CloudCompanion';
 import { CloudPlayerDock } from './components/CloudPlayerDock';
 import { CloudSkyBackground } from './components/CloudSkyBackground';
 import { MusicFlipCardModal } from './components/MusicFlipCardModal';
@@ -34,6 +35,7 @@ import {
 import {
   SKY_STARTER_PLAYLISTS,
   SKY_STARTER_TRACKS,
+  extractShortSpotifyUrl,
   parseSpotifyLink,
 } from './data/skyCatalog';
 import { useFullTrackPlayer } from './hooks/useFullTrackPlayer';
@@ -801,16 +803,21 @@ export default function App() {
   const handleImportSpotifyLink = useCallback(
     async (rawUrl: string): Promise<{ ok: boolean; message: string }> => {
       const parsed = parseSpotifyLink(rawUrl);
-      if (!parsed) {
+      const shortUrl = !parsed ? extractShortSpotifyUrl(rawUrl) : null;
+      if (!parsed && !shortUrl) {
         return {
           ok: false,
           message:
-            'Paste a valid open.spotify.com/playlist/..., /album/..., or /track/... URL.',
+            'Paste a valid open.spotify.com/playlist/..., /album/..., /track/..., or spotify.link URL.',
         };
       }
 
       try {
-        const res = await importPublicSpotifyLink(parsed.type, parsed.id);
+        const res = await importPublicSpotifyLink(
+          parsed?.type ?? null,
+          parsed?.id ?? null,
+          shortUrl ?? parsed?.canonicalUrl,
+        );
 
         if (!res.ok || !res.playlist) {
           return {
@@ -822,13 +829,22 @@ export default function App() {
         }
 
         const imported = res.playlist;
-        const entryId = `link_${parsed.id}`;
+        const resolvedId = parsed?.id ?? imported.id;
+        const resolvedType =
+          parsed?.type ??
+          (imported.uri.includes(':album:')
+            ? 'album'
+            : imported.uri.includes(':track:')
+              ? 'track'
+              : 'playlist');
+        const entryId = `link_${resolvedId}`;
         const newEntry: SavedLinkPlaylist = {
           id: entryId,
           title: imported.name,
-          spotifyUrl: parsed.canonicalUrl,
-          spotifyType: parsed.type,
-          spotifyId: parsed.id,
+          spotifyUrl:
+            parsed?.canonicalUrl || `https://open.spotify.com/${resolvedType}/${resolvedId}`,
+          spotifyType: resolvedType,
+          spotifyId: resolvedId,
           addedAt: Date.now(),
           imageUrl: imported.imageUrl,
           tracks: imported.tracks ?? [],
@@ -837,11 +853,11 @@ export default function App() {
         setSavedLinks((prev) =>
           saveSavedLinkPlaylists([
             newEntry,
-            ...prev.filter((item) => item.spotifyId !== parsed.id),
+            ...prev.filter((item) => item.spotifyId !== resolvedId),
           ]),
         );
 
-        showToast(`Imported "${imported.name}"`);
+        showToast(`Imported "${imported.name}" (${imported.tracks?.length ?? 0} songs)`);
         navigateTo({
           page: 'playlist',
           playlistId: entryId,
@@ -1465,7 +1481,7 @@ export default function App() {
                     setSearchModalOpen(true);
                     return;
                   }
-                  if (parseSpotifyLink(val)) {
+                  if (parseSpotifyLink(val) || extractShortSpotifyUrl(val)) {
                     const res = await handleImportSpotifyLink(val);
                     if (res.ok) setSearchQuery('');
                     else showToast(res.message);
@@ -1483,7 +1499,8 @@ export default function App() {
                     if (
                       currentRoute.page !== 'search' &&
                       e.target.value.trim().length > 1 &&
-                      !parseSpotifyLink(e.target.value)
+                      !parseSpotifyLink(e.target.value) &&
+                      !extractShortSpotifyUrl(e.target.value)
                     ) {
                       navigateTo({ page: 'search', query: e.target.value });
                     }
@@ -1911,6 +1928,15 @@ export default function App() {
           onOpenMusicCard={() => setMusicCardOpen(true)}
           onSelectArtist={handleOpenArtist}
           onSkipAdNow={handleSkipAdNow}
+        />
+
+        {/* Cute Music-Reactive Cloud Companion */}
+        <CloudCompanion
+          track={currentTrack}
+          isPlaying={isPlaying}
+          sourceMode={sourceMode}
+          hasActiveAd={hasActiveAd}
+          playbackRate={playbackRate}
         />
       </div>
     </MotionConfig>
