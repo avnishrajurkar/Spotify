@@ -16,6 +16,6 @@ Nimbus is a cloud-shaped music player built with React, TypeScript, Tailwind CSS
 ## Local Development
 
 ```bash
-npm install
+npm install --legacy-peer-deps
 npm run dev
 ```
