@@ -1,0 +1,184 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="cloud"] {
+  --bg-surface-solid: #ffffff;
+  --bg-surface-glass: rgba(255, 255, 255, 0.78);
+  --accent: #2c92d5;
+  --accent-deep: #17669b;
+  --accent-soft: #bfefff;
+  --sky-top: #5bb4e6;
+  --sky-mid: #a6e0ff;
+  --sky-horizon: #e6f6ff;
+  --radius-card: 44px 36px 48px 34px / 34px 46px 32px 44px;
+  --radius-btn: 9999px;
+  --radius-inner: 22px;
+  --border-strong: rgba(135, 206, 235, 0.65);
+  --border-subtle: rgba(255, 255, 255, 0.94);
+  --card-shadow:
+    0 18px 42px -12px rgba(42, 128, 185, 0.22),
+    0 4px 16px -4px rgba(135, 206, 235, 0.26),
+    inset 0 2px 14px rgba(255, 255, 255, 0.98);
+  --cloud-glow:
+    0 0 40px rgba(255, 255, 255, 0.78),
+    0 22px 52px -12px rgba(42, 128, 185, 0.28),
+    inset 0 2px 14px rgba(255, 255, 255, 0.98);
+  --text-primary: #0f2942;
+  --text-secondary: #2a4c6e;
+  --text-muted: #527494;
+}
+
+[data-theme="mist"] {
+  --sky-top: #76c2ea;
+  --sky-mid: #bce8ff;
+  --sky-horizon: #eff8ff;
+}
+
+[data-theme="daylight"] {
+  --sky-top: #4ba8df;
+  --sky-mid: #96daff;
+  --sky-horizon: #e2f4ff;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--text-primary);
+    background: linear-gradient(
+      180deg,
+      var(--sky-top) 0%,
+      var(--sky-mid) 54%,
+      var(--sky-horizon) 100%
+    );
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: 'Outfit', 'Plus Jakarta Sans', sans-serif;
+    text-wrap: balance;
+  }
+
+  .font-mono-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.cloud-surface {
+  background: var(--bg-surface-glass);
+  border: 1.5px solid var(--border-subtle);
+  box-shadow: var(--card-shadow);
+  backdrop-filter: blur(var(--nimbus-blur, 18px));
+  -webkit-backdrop-filter: blur(var(--nimbus-blur, 18px));
+}
+
+.cloud-surface-solid {
+  background: rgba(255, 255, 255, 0.94);
+  border: 1.5px solid #ffffff;
+  box-shadow: var(--cloud-glow);
+  backdrop-filter: blur(var(--nimbus-blur, 22px));
+  -webkit-backdrop-filter: blur(var(--nimbus-blur, 22px));
+}
+
+.cloud-blob-card {
+  border-radius: var(--radius-card);
+}
+
+/* Soft sculpted cloud-shaped silhouette container */
+.cloud-silhouette {
+  border-radius: 56px 48px 52px 46px / 44px 54px 40px 48px;
+  background-image: radial-gradient(
+    ellipse 85% 65% at 50% 0%,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(240, 249, 255, 0.85) 65%,
+    rgba(225, 244, 255, 0.82) 100%
+  );
+  box-shadow:
+    0 20px 50px -14px rgba(36, 128, 192, 0.25),
+    0 -8px 24px -8px rgba(255, 255, 255, 0.9),
+    inset 0 4px 16px rgba(255, 255, 255, 1);
+}
+
+.cloud-dock-shape {
+  border-radius: 48px 44px 40px 42px / 40px 44px 36px 38px;
+}
+
+.cloud-blob-btn {
+  border-radius: 9999px;
+}
+
+.cloud-blob-orb {
+  border-radius: 9999px;
+}
+
+.cloud-blob-inner {
+  border-radius: var(--radius-inner);
+}
+
+.cloud-input-shape {
+  border-radius: 9999px;
+}
+
+/* 3D Flip Card helpers */
+.perspective-1200 {
+  perspective: 1200px;
+}
+
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+
+.backface-hidden {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+@keyframes kenBurnsSlow {
+  0% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  50% {
+    transform: scale(1.06) translate3d(-1.2%, -0.8%, 0);
+  }
+  100% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+.animate-ken-burns {
+  animation: kenBurnsSlow 28s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ken-burns {
+    animation: none !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.35);
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(91, 180, 230, 0.65);
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(44, 146, 213, 0.82);
+}
