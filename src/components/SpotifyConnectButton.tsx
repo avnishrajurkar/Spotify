@@ -8,6 +8,15 @@ import {
   LogOut,
   Sparkles,
 } from 'lucide-react';
+import {
+  beginAuthPopupUrl,
+  exchangeStaticPkceCode,
+  getAuthStatus,
+  getPublicSpotifyClientId,
+  getStaticRedirectUri,
+  isStaticHostingMode,
+  logoutAuth,
+} from '../services/nimbusMusicClient';
 import type { AccountProfile } from '../types/nimbus';
 import { CLOUD_SPRING, CloudButton, CloudModal } from './cloud/CloudPrimitives';
 
@@ -33,6 +42,7 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
   const [authIssue, setAuthIssue] = useState<string | null>(null);
   const popupRef = useRef<Window | null>(null);
   const pollRef = useRef<number | null>(null);
+  const pkceInFlightRef = useRef(false);
   const onStatusChangedRef = useRef(onStatusChanged);
   const onShowToastRef = useRef(onShowToast);
   onStatusChangedRef.current = onStatusChanged;
@@ -47,13 +57,7 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
 
   const recheckAuthStatus = useCallback(async () => {
     try {
-      const resp = await fetch('/api/auth/status', { credentials: 'include' });
-      const data = (await resp.json()) as {
-        connected: boolean;
-        configured: boolean;
-        authError?: string | null;
-        profile: AccountProfile | null;
-      };
+      const data = await getAuthStatus();
       onStatusChangedRef.current(data.connected, data.profile, data.configured);
       return data;
     } catch {
@@ -82,6 +86,43 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
               'Spotify authorized the popup, but your browser did not persist the session cookie inside the preview iframe. Allow third-party cookies for this site or open Nimbus in a full browser tab.',
           );
         }
+      } else if (event.data?.type === 'OAUTH_PKCE_CODE') {
+        stopPolling();
+        popupRef.current = null;
+        const code = typeof event.data?.code === 'string' ? event.data.code : '';
+        const state = typeof event.data?.state === 'string' ? event.data.state : '';
+        if (!code || !state) {
+          setBusy(false);
+          setAuthIssue('Spotify returned an incomplete PKCE authorization response.');
+          return;
+        }
+        pkceInFlightRef.current = true;
+        try {
+          const exchange = await exchangeStaticPkceCode(
+            code,
+            state,
+            getPublicSpotifyClientId(),
+          );
+          if (!exchange.ok) {
+            setBusy(false);
+            setAuthIssue(exchange.error || 'Spotify PKCE sign-in failed.');
+            return;
+          }
+          const status = await recheckAuthStatus();
+          setBusy(false);
+          if (status?.connected) {
+            setAuthIssue(null);
+            onShowToastRef.current(
+              `Signed in as ${status.profile?.displayName || 'Spotify Listener'}`,
+            );
+          } else {
+            setAuthIssue(
+              status?.authError || 'Could not load Spotify profile after PKCE exchange.',
+            );
+          }
+        } finally {
+          pkceInFlightRef.current = false;
+        }
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
@@ -109,11 +150,14 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
     setAuthIssue(null);
     setBusy(true);
     try {
-      const resp = await fetch('/api/auth/url', { credentials: 'include' });
-      const data = (await resp.json()) as { url?: string; error?: string };
-      if (!resp.ok || !data.url) {
+      const data = await beginAuthPopupUrl();
+      if (!data.url) {
         setBusy(false);
-        setSetupInfoOpen(true);
+        if (data.error && !isStaticHostingMode()) {
+          setAuthIssue(data.error);
+        } else {
+          setSetupInfoOpen(true);
+        }
         return;
       }
 
@@ -132,9 +176,11 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
 
       stopPolling();
       pollRef.current = window.setInterval(async () => {
+        if (pkceInFlightRef.current) return;
         if (!popupRef.current || popupRef.current.closed) {
           stopPolling();
           popupRef.current = null;
+          if (pkceInFlightRef.current) return;
           const status = await recheckAuthStatus();
           setBusy(false);
           if (status?.connected) {
@@ -156,10 +202,7 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
   const handleLogout = async () => {
     setBusy(true);
     try {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        credentials: 'include',
-      });
+      await logoutAuth();
       onStatusChanged(false, null, configured);
       onShowToast('Signed out of Spotify');
     } finally {
@@ -209,6 +252,13 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
     );
   }
 
+  const staticMode = isStaticHostingMode();
+  const redirectUriHint = staticMode
+    ? getStaticRedirectUri()
+    : typeof window !== 'undefined'
+      ? `${window.location.origin}/auth/callback`
+      : '/auth/callback';
+
   return (
     <>
       <CloudButton
@@ -238,16 +288,24 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
               In your Spotify Developer App settings, register this exact Redirect URI:
             </p>
             <code className="block text-xs bg-white px-3 py-2 rounded-2xl border border-[#CBEBFF] text-[#0F2942] break-all select-all">
-              {typeof window !== 'undefined'
-                ? `${window.location.origin}/auth/callback`
-                : '/auth/callback'}
+              {redirectUriHint}
             </code>
           </div>
 
-          <p className="text-xs leading-relaxed">
-            Then set <span className="font-semibold text-[#0F2942]">SPOTIFY_CLIENT_ID</span> and{' '}
-            <span className="font-semibold text-[#0F2942]">SPOTIFY_CLIENT_SECRET</span> in your project Secrets panel and refresh.
-          </p>
+          {staticMode ? (
+            <p className="text-xs leading-relaxed">
+              For GitHub Pages static hosting, Nimbus uses public secret-free PKCE OAuth. Set{' '}
+              <span className="font-semibold text-[#0F2942]">VITE_SPOTIFY_CLIENT_ID</span> in your
+              GitHub Repository Settings &rarr; Secrets and variables &rarr; Actions &rarr; Variables,
+              then re-run the Pages deploy workflow.
+            </p>
+          ) : (
+            <p className="text-xs leading-relaxed">
+              Then set <span className="font-semibold text-[#0F2942]">SPOTIFY_CLIENT_ID</span> and{' '}
+              <span className="font-semibold text-[#0F2942]">SPOTIFY_CLIENT_SECRET</span> in your
+              project Secrets panel and refresh.
+            </p>
+          )}
 
           <div className="flex justify-end">
             <CloudButton variant="primary" size="sm" onClick={() => setSetupInfoOpen(false)}>

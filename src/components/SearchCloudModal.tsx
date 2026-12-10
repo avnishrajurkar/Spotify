@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { Link2, Music, Play, Plus, Search } from 'lucide-react';
+import { searchCatalogTracks } from '../services/nimbusMusicClient';
 import type { SearchScope, SpotifyTrack } from '../types/nimbus';
 import {
   CLOUD_SPRING,
@@ -60,12 +61,7 @@ export const SearchCloudModal: React.FC<SearchCloudModalProps> = ({
       setLoading(true);
       setErrorMsg(null);
       try {
-        const res = await fetch(
-          `/api/music/search?q=${encodeURIComponent(trimmed)}&scope=${scope}`,
-        );
-        if (!res.ok) throw new Error('Could not search songs right now');
-        const data = (await res.json()) as { tracks?: SpotifyTrack[] };
-        const fetched = data.tracks ?? [];
+        const fetched = await searchCatalogTracks(trimmed, scope);
         if (fetched.length > 0) {
           setTracks(fetched);
         } else {

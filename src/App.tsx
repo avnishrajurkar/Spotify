@@ -45,6 +45,18 @@ import { PlaylistDetailPage } from './pages/PlaylistDetailPage';
 import { SearchPage } from './pages/SearchPage';
 import { StudioPage } from './pages/StudioPage';
 import {
+  createSpotifyUserPlaylist,
+  fetchFeaturedPlaylists,
+  fetchSpotifyArtistDetails,
+  fetchSpotifyPlaylistById,
+  fetchSpotifyUserFeed,
+  fetchTrackLyrics,
+  getAuthStatus,
+  importPublicSpotifyLink,
+  searchCatalogTracks,
+  toggleSpotifyTrackLike,
+} from './services/nimbusMusicClient';
+import {
   appendListeningHistory,
   clearCustomBackgroundBlob,
   clearListeningHistory,
@@ -349,9 +361,8 @@ export default function App() {
   // Load Spotify OAuth session status on boot
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/auth/status', { credentials: 'include' })
-      .then((r) => r.json())
-      .then((data: { connected?: boolean; configured?: boolean; profile?: AccountProfile | null }) => {
+    getAuthStatus()
+      .then((data) => {
         if (cancelled) return;
         setSpotifyConfigured(Boolean(data.configured));
         if (data.connected && data.profile) {
@@ -376,9 +387,8 @@ export default function App() {
   // Load personalized Spotify feed whenever connected
   const loadSpotifyUserFeed = useCallback(async () => {
     try {
-      const resp = await fetch('/api/spotify/feed', { credentials: 'include' });
-      if (!resp.ok) return;
-      const feed = (await resp.json()) as SpotifyUserFeed;
+      const feed = await fetchSpotifyUserFeed();
+      if (!feed) return;
       setSpotifyFeed(feed);
       if (Array.isArray(feed.likedTracks) && feed.likedTracks.length > 0) {
         setLikedTracks((prev) => {
@@ -407,12 +417,11 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     setLoadingFeatured(true);
-    fetch('/api/music/featured')
-      .then((r) => r.json())
-      .then((data: { playlists?: SpotifyPlaylist[] }) => {
+    fetchFeaturedPlaylists()
+      .then((playlists) => {
         if (cancelled) return;
-        if (Array.isArray(data.playlists) && data.playlists.length > 0) {
-          setFeaturedPlaylists(data.playlists);
+        if (Array.isArray(playlists) && playlists.length > 0) {
+          setFeaturedPlaylists(playlists);
         }
       })
       .catch(() => {})
@@ -432,18 +441,13 @@ export default function App() {
       }
       setLoadingPlaylistId(playlistId);
       try {
-        const resp = await fetch(
-          `/api/spotify/playlist/${encodeURIComponent(playlistId)}`,
-          { credentials: 'include' },
-        );
-        if (!resp.ok) return null;
-        const data = (await resp.json()) as { playlist?: SpotifyPlaylist };
-        if (data.playlist) {
+        const playlist = await fetchSpotifyPlaylistById(playlistId);
+        if (playlist) {
           setSpotifyPlaylistCache((prev) => ({
             ...prev,
-            [playlistId]: data.playlist!,
+            [playlistId]: playlist,
           }));
-          return data.playlist;
+          return playlist;
         }
         return null;
       } catch {
@@ -475,28 +479,19 @@ export default function App() {
       loading: true,
     });
 
-    fetch(`/api/spotify/artist/${encodeURIComponent(currentRoute.artistId)}`, {
-      credentials: 'include',
-    })
-      .then((r) => r.json())
-      .then(
-        (data: {
-          artist?: SpotifyArtist;
-          topTracks?: SpotifyTrack[];
-          albums?: SpotifyPlaylist[];
-        }) => {
-          if (cancelled) return;
-          setArtistViewState({
-            artist: data.artist ?? {
-              id: currentRoute.artistId,
-              name: currentRoute.artistName,
-            },
-            topTracks: data.topTracks ?? [],
-            albums: data.albums ?? [],
-            loading: false,
-          });
-        },
-      )
+    fetchSpotifyArtistDetails(currentRoute.artistId)
+      .then((data) => {
+        if (cancelled) return;
+        setArtistViewState({
+          artist: data.artist ?? {
+            id: currentRoute.artistId,
+            name: currentRoute.artistName,
+          },
+          topTracks: data.topTracks ?? [],
+          albums: data.albums ?? [],
+          loading: false,
+        });
+      })
       .catch(() => {
         if (!cancelled) {
           setArtistViewState((prev) => ({ ...prev, loading: false }));
@@ -520,13 +515,10 @@ export default function App() {
     let cancelled = false;
     setSearchLoading(true);
     const timer = window.setTimeout(() => {
-      fetch(
-        `/api/music/search?q=${encodeURIComponent(q)}&scope=${searchScope}`,
-      )
-        .then((r) => r.json())
-        .then((data: { tracks?: SpotifyTrack[] }) => {
+      searchCatalogTracks(q, searchScope)
+        .then((tracks) => {
           if (cancelled) return;
-          setSearchResults(data.tracks && data.tracks.length > 0 ? data.tracks : []);
+          setSearchResults(tracks.length > 0 ? tracks : []);
         })
         .catch(() => {
           if (!cancelled) setSearchResults([]);
@@ -551,15 +543,13 @@ export default function App() {
 
     let cancelled = false;
     setLyricsLoading(true);
-    const params = new URLSearchParams({
-      title: currentTrack.name,
-      artist: currentTrack.artists[0] || '',
-      durationSec: String(Math.round((currentTrack.durationMs || 180000) / 1000)),
-    });
 
-    fetch(`/api/music/lyrics?${params.toString()}`)
-      .then((r) => r.json())
-      .then((data: LyricsResult) => {
+    fetchTrackLyrics(
+      currentTrack.name,
+      currentTrack.artists[0] || '',
+      (currentTrack.durationMs || 180000) / 1000,
+    )
+      .then((data) => {
         if (!cancelled) setLyrics(data);
       })
       .catch(() => {
@@ -730,10 +720,9 @@ export default function App() {
 
   const handleToggleLike = useCallback(
     (track: SpotifyTrack) => {
-      let nextLikedState = true;
+      const nextLikedState = !likedTracks.some((t) => t.id === track.id);
       setLikedTracks((prev) => {
         const exists = prev.some((t) => t.id === track.id);
-        nextLikedState = !exists;
         const next = exists
           ? prev.filter((t) => t.id !== track.id)
           : [track, ...prev];
@@ -742,15 +731,10 @@ export default function App() {
       });
 
       if (profile.connected && /^[A-Za-z0-9]{10,40}$/.test(track.id)) {
-        void fetch('/api/spotify/library/toggle', {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ trackId: track.id, liked: nextLikedState }),
-        });
+        void toggleSpotifyTrackLike(track.id, nextLikedState);
       }
     },
-    [profile.connected, showToast],
+    [likedTracks, profile.connected, showToast],
   );
 
   const handleAddToQueue = useCallback(
@@ -826,24 +810,18 @@ export default function App() {
       }
 
       try {
-        const resp = await fetch(
-          `/api/music/spotify-import?type=${parsed.type}&id=${parsed.id}`,
-        );
-        const data = (await resp.json()) as {
-          playlist?: SpotifyPlaylist;
-          error?: string;
-        };
+        const res = await importPublicSpotifyLink(parsed.type, parsed.id);
 
-        if (!resp.ok || !data.playlist) {
+        if (!res.ok || !res.playlist) {
           return {
             ok: false,
             message:
-              data.error ||
+              res.error ||
               'Could not retrieve songs for this link. Verify the playlist is public.',
           };
         }
 
-        const imported = data.playlist;
+        const imported = res.playlist;
         const entryId = `link_${parsed.id}`;
         const newEntry: SavedLinkPlaylist = {
           id: entryId,
@@ -888,31 +866,23 @@ export default function App() {
     async (name: string) => {
       if (profile.connected) {
         try {
-          const resp = await fetch('/api/spotify/playlists/create', {
-            method: 'POST',
-            credentials: 'include',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name }),
-          });
-          if (resp.ok) {
-            const data = (await resp.json()) as { playlist?: SpotifyPlaylist };
-            if (data.playlist) {
-              setSpotifyFeed((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      userPlaylists: [data.playlist!, ...prev.userPlaylists],
-                    }
-                  : prev,
-              );
-              showToast(`Created Spotify playlist "${name}"`);
-              navigateTo({
-                page: 'playlist',
-                playlistId: data.playlist.id,
-                source: 'spotify',
-              });
-              return;
-            }
+          const created = await createSpotifyUserPlaylist(name);
+          if (created) {
+            setSpotifyFeed((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    userPlaylists: [created, ...prev.userPlaylists],
+                  }
+                : prev,
+            );
+            showToast(`Created Spotify playlist "${name}"`);
+            navigateTo({
+              page: 'playlist',
+              playlistId: created.id,
+              source: 'spotify',
+            });
+            return;
           }
         } catch {
           // Fall back to local custom playlist

@@ -47,6 +47,7 @@ export interface SpotifyTrack {
   albumArt?: string;
   durationMs: number;
   previewUrl?: string | null;
+  streamUrl?: string | null;
   youtubeVideoId?: string;
   sourceTag?: string;
   isLocalFallback?: boolean;

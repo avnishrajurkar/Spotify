@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { cozyAudioEngine } from '../audio/cozyAudioEngine';
+import { resolveFullTrackStream } from '../services/nimbusMusicClient';
 import type { SpotifyTrack } from '../types/nimbus';
 
 interface YTPlayerInstance {
@@ -37,6 +38,7 @@ interface YTWindow extends Window {
 }
 
 export type PlaybackSourceMode = 'full' | 'preview' | 'cozy';
+type AudioBackendKind = 'youtube' | 'audio' | 'cozy';
 
 export function useFullTrackPlayer(onTrackEnded: () => void) {
   const [isPlaying, setIsPlaying] = useState(false);
@@ -49,8 +51,10 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const ytReadyRef = useRef(false);
   const pendingVideoQueueRef = useRef<string[]>([]);
+  const fallbackStreamRef = useRef<string | null>(null);
   const fallbackPreviewRef = useRef<string | null>(null);
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const htmlAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioBackendRef = useRef<AudioBackendKind>('cozy');
   const activeModeRef = useRef<PlaybackSourceMode>('cozy');
   const isPlayingRef = useRef(false);
   const volumeRef = useRef(0.75);
@@ -60,17 +64,21 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
   const onEndedRef = useRef(onTrackEnded);
   onEndedRef.current = onTrackEnded;
 
-  const stopPreviewAudio = useCallback(() => {
-    if (previewAudioRef.current) {
-      previewAudioRef.current.pause();
-      previewAudioRef.current.src = '';
-      previewAudioRef.current = null;
+  const stopHtmlAudio = useCallback(() => {
+    if (htmlAudioRef.current) {
+      htmlAudioRef.current.onended = null;
+      htmlAudioRef.current.onerror = null;
+      htmlAudioRef.current.onloadedmetadata = null;
+      htmlAudioRef.current.pause();
+      htmlAudioRef.current.src = '';
+      htmlAudioRef.current = null;
     }
   }, []);
 
   const activateCozyFallback = useCallback(
     (fallbackDurationMs = 180000) => {
-      stopPreviewAudio();
+      stopHtmlAudio();
+      audioBackendRef.current = 'cozy';
       activeModeRef.current = 'cozy';
       setSourceMode('cozy');
       setDurationMs(fallbackDurationMs);
@@ -78,19 +86,20 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
       isPlayingRef.current = true;
       setIsPlaying(true);
     },
-    [stopPreviewAudio],
+    [stopHtmlAudio],
   );
 
-  const activatePreviewFallback = useCallback(
-    async (previewUrl: string | null | undefined, fallbackDurationMs: number) => {
-      if (!previewUrl) {
-        activateCozyFallback(fallbackDurationMs);
-        return;
-      }
+  const playHtmlAudioUrl = useCallback(
+    async (
+      url: string | null | undefined,
+      mode: 'full' | 'preview',
+      fallbackDurationMs: number,
+    ): Promise<boolean> => {
+      if (!url) return false;
       try {
         cozyAudioEngine.stopCozyLoop();
-        stopPreviewAudio();
-        const audio = new Audio(previewUrl);
+        stopHtmlAudio();
+        const audio = new Audio(url);
         audio.volume = volumeRef.current;
         audio.playbackRate = playbackRateRef.current;
         audio.onloadedmetadata = () => {
@@ -101,17 +110,39 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         audio.onended = () => {
           onEndedRef.current();
         };
-        previewAudioRef.current = audio;
+        htmlAudioRef.current = audio;
         await audio.play();
-        activeModeRef.current = 'preview';
-        setSourceMode('preview');
+        audioBackendRef.current = 'audio';
+        activeModeRef.current = mode;
+        setSourceMode(mode);
         isPlayingRef.current = true;
         setIsPlaying(true);
+        return true;
       } catch {
-        activateCozyFallback(fallbackDurationMs);
+        stopHtmlAudio();
+        return false;
       }
     },
-    [activateCozyFallback, stopPreviewAudio],
+    [stopHtmlAudio],
+  );
+
+  const activateBestFallback = useCallback(
+    async (
+      streamUrl: string | null | undefined,
+      previewUrl: string | null | undefined,
+      fallbackDurationMs: number,
+    ) => {
+      if (streamUrl) {
+        const ok = await playHtmlAudioUrl(streamUrl, 'full', fallbackDurationMs);
+        if (ok) return;
+      }
+      if (previewUrl) {
+        const ok = await playHtmlAudioUrl(previewUrl, 'preview', fallbackDurationMs);
+        if (ok) return;
+      }
+      activateCozyFallback(fallbackDurationMs);
+    },
+    [activateCozyFallback, playHtmlAudioUrl],
   );
 
   const ensureYouTubePlayer = useCallback((): Promise<YTPlayerInstance | null> => {
@@ -165,7 +196,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
               resolve(player);
             },
             onStateChange: (ev) => {
-              if (activeModeRef.current !== 'full') return;
+              if (audioBackendRef.current !== 'youtube') return;
               // 1 = PLAYING, 2 = PAUSED, 0 = ENDED
               if (ev.data === 1) {
                 isPlayingRef.current = true;
@@ -182,12 +213,16 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
               }
             },
             onError: () => {
-              if (activeModeRef.current !== 'full') return;
+              if (audioBackendRef.current !== 'youtube') return;
               const nextVid = pendingVideoQueueRef.current.shift();
               if (nextVid) {
                 player.loadVideoById(nextVid);
               } else {
-                void activatePreviewFallback(fallbackPreviewRef.current, 180000);
+                void activateBestFallback(
+                  fallbackStreamRef.current,
+                  fallbackPreviewRef.current,
+                  180000,
+                );
               }
             },
           },
@@ -216,15 +251,15 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         }, 5000);
       }
     });
-  }, [activatePreviewFallback]);
+  }, [activateBestFallback]);
 
   // Poll progress cleanly for all playback modes
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (!isPlayingRef.current) return;
-      const mode = activeModeRef.current;
+      const backend = audioBackendRef.current;
 
-      if (mode === 'full' && ytPlayerRef.current && ytReadyRef.current) {
+      if (backend === 'youtube' && ytPlayerRef.current && ytReadyRef.current) {
         const cur = ytPlayerRef.current.getCurrentTime();
         const dur = ytPlayerRef.current.getDuration();
         if (Number.isFinite(cur) && cur >= 0) {
@@ -233,9 +268,9 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         if (Number.isFinite(dur) && dur > 0) {
           setDurationMs(dur * 1000);
         }
-      } else if (mode === 'preview' && previewAudioRef.current) {
-        setProgressMs(previewAudioRef.current.currentTime * 1000);
-      } else if (mode === 'cozy') {
+      } else if (backend === 'audio' && htmlAudioRef.current) {
+        setProgressMs(htmlAudioRef.current.currentTime * 1000);
+      } else if (backend === 'cozy') {
         setProgressMs((prev) => {
           const next = prev + 350 * playbackRateRef.current;
           if (next >= durationMs) {
@@ -253,9 +288,10 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
   const playTrack = useCallback(
     async (track: SpotifyTrack) => {
       const attemptId = ++playAttemptIdRef.current;
+      const fallbackDur = track.durationMs || 180000;
       setProgressMs(0);
-      setDurationMs(track.durationMs || 180000);
-      stopPreviewAudio();
+      setDurationMs(fallbackDur);
+      stopHtmlAudio();
       cozyAudioEngine.stopCozyLoop();
 
       if (ytPlayerRef.current && ytReadyRef.current) {
@@ -267,39 +303,46 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
       }
 
       if (track.isLocalFallback) {
-        activateCozyFallback(track.durationMs || 180000);
+        activateCozyFallback(fallbackDur);
         return;
       }
 
       let videoIds: string[] = track.youtubeVideoId
         ? [track.youtubeVideoId]
         : [];
+      let resolvedStream: string | null = track.streamUrl ?? null;
       let resolvedPreview: string | null = track.previewUrl ?? null;
+
+      if (resolvedStream) {
+        fallbackStreamRef.current = resolvedStream;
+        fallbackPreviewRef.current = resolvedPreview;
+        const ok = await playHtmlAudioUrl(resolvedStream, 'full', fallbackDur);
+        if (attemptId !== playAttemptIdRef.current) return;
+        if (ok) return;
+        resolvedStream = null;
+      }
 
       if (videoIds.length === 0) {
         try {
-          const params = new URLSearchParams({
-            title: track.name,
-            artist: track.artists[0] || '',
-          });
-          const resp = await fetch(`/api/music/full-stream?${params.toString()}`);
-          if (resp.ok) {
-            const data = (await resp.json()) as {
-              videoIds?: string[];
-              previewUrl?: string | null;
-            };
-            videoIds = Array.isArray(data.videoIds) ? data.videoIds : [];
-            if (!resolvedPreview && data.previewUrl) {
-              resolvedPreview = data.previewUrl;
-            }
+          const data = await resolveFullTrackStream(
+            track.name,
+            track.artists[0] || '',
+          );
+          videoIds = data.videoIds;
+          if (!resolvedStream && data.streamUrl) {
+            resolvedStream = data.streamUrl;
+          }
+          if (!resolvedPreview && data.previewUrl) {
+            resolvedPreview = data.previewUrl;
           }
         } catch {
-          // Fall through to preview or cozy loop
+          // Fall through to audio stream, preview, or cozy loop
         }
       }
 
       if (attemptId !== playAttemptIdRef.current) return;
 
+      fallbackStreamRef.current = resolvedStream;
       fallbackPreviewRef.current = resolvedPreview;
 
       if (videoIds.length > 0) {
@@ -307,6 +350,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         if (attemptId !== playAttemptIdRef.current) return;
 
         if (player) {
+          audioBackendRef.current = 'youtube';
           activeModeRef.current = 'full';
           setSourceMode('full');
           pendingVideoQueueRef.current = videoIds.slice(1);
@@ -320,14 +364,20 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         }
       }
 
-      await activatePreviewFallback(resolvedPreview, track.durationMs || 180000);
+      await activateBestFallback(resolvedStream, resolvedPreview, fallbackDur);
     },
-    [stopPreviewAudio, activateCozyFallback, ensureYouTubePlayer, activatePreviewFallback],
+    [
+      stopHtmlAudio,
+      activateCozyFallback,
+      playHtmlAudioUrl,
+      ensureYouTubePlayer,
+      activateBestFallback,
+    ],
   );
 
   const togglePlay = useCallback(async () => {
-    const mode = activeModeRef.current;
-    if (mode === 'full' && ytPlayerRef.current && ytReadyRef.current) {
+    const backend = audioBackendRef.current;
+    if (backend === 'youtube' && ytPlayerRef.current && ytReadyRef.current) {
       if (isPlayingRef.current) {
         ytPlayerRef.current.pauseVideo();
         isPlayingRef.current = false;
@@ -340,13 +390,13 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
       return;
     }
 
-    if (mode === 'preview' && previewAudioRef.current) {
+    if (backend === 'audio' && htmlAudioRef.current) {
       if (isPlayingRef.current) {
-        previewAudioRef.current.pause();
+        htmlAudioRef.current.pause();
         isPlayingRef.current = false;
         setIsPlaying(false);
       } else {
-        await previewAudioRef.current.play().catch(() => {});
+        await htmlAudioRef.current.play().catch(() => {});
         isPlayingRef.current = true;
         setIsPlaying(true);
       }
@@ -366,11 +416,11 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
 
   const seek = useCallback((ms: number) => {
     setProgressMs(ms);
-    const mode = activeModeRef.current;
-    if (mode === 'full' && ytPlayerRef.current && ytReadyRef.current) {
+    const backend = audioBackendRef.current;
+    if (backend === 'youtube' && ytPlayerRef.current && ytReadyRef.current) {
       ytPlayerRef.current.seekTo(ms / 1000, true);
-    } else if (mode === 'preview' && previewAudioRef.current) {
-      previewAudioRef.current.currentTime = ms / 1000;
+    } else if (backend === 'audio' && htmlAudioRef.current) {
+      htmlAudioRef.current.currentTime = ms / 1000;
     }
   }, []);
 
@@ -382,10 +432,10 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
     if (ytPlayerRef.current && ytReadyRef.current) {
       ytPlayerRef.current.setVolume(Math.round(clamped * 100));
     }
-    if (previewAudioRef.current) {
-      previewAudioRef.current.volume = clamped;
+    if (htmlAudioRef.current) {
+      htmlAudioRef.current.volume = clamped;
     }
-    if (activeModeRef.current === 'cozy' && isPlayingRef.current) {
+    if (audioBackendRef.current === 'cozy' && isPlayingRef.current) {
       cozyAudioEngine.setCozyLoopVolume(Math.max(0.05, clamped * 0.45));
     }
   }, []);
@@ -395,8 +445,8 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
       if (muted) ytPlayerRef.current.mute();
       else ytPlayerRef.current.unMute();
     }
-    if (previewAudioRef.current) {
-      previewAudioRef.current.muted = muted;
+    if (htmlAudioRef.current) {
+      htmlAudioRef.current.muted = muted;
     }
   }, []);
 
@@ -408,14 +458,14 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
     if (ytPlayerRef.current && ytReadyRef.current) {
       ytPlayerRef.current.setPlaybackRate?.(clamped);
     }
-    if (previewAudioRef.current) {
-      previewAudioRef.current.playbackRate = clamped;
+    if (htmlAudioRef.current) {
+      htmlAudioRef.current.playbackRate = clamped;
     }
   }, []);
 
   useEffect(() => {
     return () => {
-      stopPreviewAudio();
+      stopHtmlAudio();
       cozyAudioEngine.stopCozyLoop();
       if (ytPlayerRef.current) {
         try {
@@ -425,7 +475,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         }
       }
     };
-  }, [stopPreviewAudio]);
+  }, [stopHtmlAudio]);
 
   return {
     isPlaying,
