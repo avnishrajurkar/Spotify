@@ -57,43 +57,61 @@
         var state = params.get('state');
         var msgEl = document.getElementById('status-msg');
         var closeBtn = document.getElementById('close-btn');
+        var channel =
+          typeof BroadcastChannel !== 'undefined'
+            ? new BroadcastChannel('nimbus_pkce_channel')
+            : null;
 
-        function showError(text) {
+        function showStatus(text, showClose) {
           if (msgEl) msgEl.textContent = text;
-          if (closeBtn) closeBtn.style.display = 'inline-block';
+          if (closeBtn && showClose) closeBtn.style.display = 'inline-block';
+        }
+
+        function deliverPayload(payload) {
+          var delivered = false;
+          try {
+            if (window.opener && !window.opener.closed) {
+              window.opener.postMessage(payload, window.location.origin);
+              delivered = true;
+            }
+          } catch (e) {}
+          try {
+            if (channel) {
+              channel.postMessage(payload);
+              delivered = true;
+            }
+          } catch (e) {}
+          return delivered;
         }
 
         if (error) {
           var errText = 'Spotify sign-in returned: ' + error;
-          try {
-            if (window.opener) {
-              window.opener.postMessage(
-                { type: 'OAUTH_AUTH_ERROR', error: errText },
-                window.location.origin,
-              );
-            }
-          } catch (e) {}
-          showError(errText);
+          deliverPayload({ type: 'OAUTH_AUTH_ERROR', error: errText });
+          showStatus(errText, true);
           return;
         }
 
         if (!code || !state) {
-          showError('Missing authorization code or state from Spotify.');
+          showStatus('Missing authorization code or state from Spotify.', true);
           return;
         }
 
-        try {
-          if (window.opener) {
-            window.opener.postMessage(
-              { type: 'OAUTH_PKCE_CODE', code: code, state: state },
-              window.location.origin,
-            );
+        var sent = deliverPayload({
+          type: 'OAUTH_PKCE_CODE',
+          code: code,
+          state: state,
+        });
+
+        if (sent) {
+          showStatus('Signed in! Returning to Nimbus...', false);
+          window.setTimeout(function () {
+            try {
+              if (channel) channel.close();
+            } catch (e) {}
             window.close();
-          } else {
-            showError('Please trigger Spotify login from the main Nimbus window.');
-          }
-        } catch (e) {
-          showError('Could not return authorization code to the opener window.');
+          }, 180);
+        } else {
+          showStatus('Please start Spotify Login from the main Nimbus window.', true);
         }
       })();
     </script>

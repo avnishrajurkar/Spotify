@@ -53,6 +53,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
   const pendingVideoQueueRef = useRef<string[]>([]);
   const fallbackStreamRef = useRef<string | null>(null);
   const fallbackPreviewRef = useRef<string | null>(null);
+  const fallbackDurationRef = useRef(180000);
   const htmlAudioRef = useRef<HTMLAudioElement | null>(null);
   const audioBackendRef = useRef<AudioBackendKind>('cozy');
   const activeModeRef = useRef<PlaybackSourceMode>('cozy');
@@ -221,7 +222,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
                 void activateBestFallback(
                   fallbackStreamRef.current,
                   fallbackPreviewRef.current,
-                  180000,
+                  fallbackDurationRef.current,
                 );
               }
             },
@@ -289,6 +290,8 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
     async (track: SpotifyTrack) => {
       const attemptId = ++playAttemptIdRef.current;
       const fallbackDur = track.durationMs || 180000;
+      fallbackDurationRef.current = fallbackDur;
+      pendingVideoQueueRef.current = [];
       setProgressMs(0);
       setDurationMs(fallbackDur);
       stopHtmlAudio();
@@ -322,7 +325,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         resolvedStream = null;
       }
 
-      if (videoIds.length === 0) {
+      if (videoIds.length === 0 && !resolvedStream) {
         try {
           const data = await resolveFullTrackStream(
             track.name,
@@ -345,6 +348,13 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
       fallbackStreamRef.current = resolvedStream;
       fallbackPreviewRef.current = resolvedPreview;
 
+      if (resolvedStream) {
+        const ok = await playHtmlAudioUrl(resolvedStream, 'full', fallbackDur);
+        if (attemptId !== playAttemptIdRef.current) return;
+        if (ok) return;
+        fallbackStreamRef.current = null;
+      }
+
       if (videoIds.length > 0) {
         const player = await ensureYouTubePlayer();
         if (attemptId !== playAttemptIdRef.current) return;
@@ -364,7 +374,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         }
       }
 
-      await activateBestFallback(resolvedStream, resolvedPreview, fallbackDur);
+      await activateBestFallback(null, resolvedPreview, fallbackDur);
     },
     [
       stopHtmlAudio,

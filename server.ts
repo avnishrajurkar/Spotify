@@ -1267,6 +1267,49 @@ app.get('/api/music/search', async (req, res) => {
   }
 });
 
+function normalizeServerMatchText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isServerTrackMatch(
+  candidateTitle: string,
+  candidateArtist: string,
+  targetTitle: string,
+  targetArtist: string,
+): boolean {
+  const cTitle = normalizeServerMatchText(candidateTitle);
+  const tTitle = normalizeServerMatchText(targetTitle);
+  if (!cTitle || !tTitle) return false;
+
+  const titleMatched =
+    cTitle === tTitle ||
+    cTitle.includes(tTitle) ||
+    tTitle.includes(cTitle) ||
+    (() => {
+      const tWords = tTitle.split(' ').filter((w) => w.length >= 2);
+      if (tWords.length === 0) return false;
+      const matched = tWords.filter((w) => cTitle.includes(w));
+      return matched.length / tWords.length >= 0.75;
+    })();
+
+  if (!titleMatched) return false;
+
+  const cleanArtist = normalizeServerMatchText(targetArtist);
+  if (!cleanArtist || ['artist', 'spotify', 'unknown artist', 'nimbus'].includes(cleanArtist)) {
+    return true;
+  }
+  const artistWords = cleanArtist.split(' ').filter((w) => w.length >= 2);
+  if (artistWords.length === 0) return true;
+  const cAll = `${normalizeServerMatchText(candidateArtist)} ${cTitle}`;
+  return artistWords.some((w) => cAll.includes(w));
+}
+
 app.get('/api/music/full-stream', async (req, res) => {
   const title = typeof req.query['title'] === 'string' ? req.query['title'].trim() : '';
   const artist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim() : '';
@@ -1276,59 +1319,100 @@ app.get('/api/music/full-stream', async (req, res) => {
   }
 
   const query = `${title} ${artist} audio`.trim().slice(0, 140);
+  const cleanQuery = `${title} ${artist}`.trim().slice(0, 120);
   const videoIds: string[] = [];
-
-  try {
-    const ytResp = await fetch(
-      `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
-      {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-      },
-    );
-    if (ytResp.ok) {
-      const html = await ytResp.text();
-      const matches = html.matchAll(/"videoId":"([A-Za-z0-9_-]{11})"/g);
-      for (const m of matches) {
-        const vid = m[1];
-        if (vid && !videoIds.includes(vid)) {
-          videoIds.push(vid);
-          if (videoIds.length >= 4) break;
-        }
-      }
-    }
-  } catch {
-    // Fallback handled below
-  }
-
+  let streamUrl: string | null = null;
   let previewUrl: string | null = null;
   let albumArt: string | null = null;
-  try {
-    const params = new URLSearchParams({
-      term: `${title} ${artist}`.trim().slice(0, 120),
-      entity: 'song',
-      limit: '2',
-    });
-    const itunesResp = await fetch(
-      `https://itunes.apple.com/search?${params.toString()}`,
-    );
-    if (itunesResp.ok) {
-      const itData = (await itunesResp.json()) as {
-        results?: Array<{ previewUrl?: string; artworkUrl100?: string }>;
-      };
-      previewUrl = itData.results?.[0]?.previewUrl ?? null;
-      albumArt =
-        itData.results?.[0]?.artworkUrl100?.replace('100x100bb', '400x400bb') ??
-        null;
-    }
-  } catch {
-    // Ignore preview error
-  }
 
-  res.json({ videoIds, previewUrl, albumArt });
+  await Promise.all([
+    (async () => {
+      try {
+        const ytResp = await fetch(
+          `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
+          {
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+          },
+        );
+        if (ytResp.ok) {
+          const html = await ytResp.text();
+          const matches = html.matchAll(/"videoId":"([A-Za-z0-9_-]{11})"/g);
+          for (const m of matches) {
+            const vid = m[1];
+            if (vid && !videoIds.includes(vid)) {
+              videoIds.push(vid);
+              if (videoIds.length >= 4) break;
+            }
+          }
+        }
+      } catch {
+        // Fallback handled below
+      }
+    })(),
+    (async () => {
+      try {
+        const jioParams = new URLSearchParams({ query: cleanQuery, limit: '4' });
+        const jioResp = await fetch(
+          `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?${jioParams.toString()}`,
+        );
+        if (jioResp.ok) {
+          const jioData = (await jioResp.json()) as {
+            data?: {
+              results?: Array<{
+                name?: string;
+                primaryArtists?: string;
+                downloadUrl?: Array<{ quality?: string; link?: string }>;
+              }>;
+            };
+          };
+          for (const item of jioData.data?.results ?? []) {
+            if (
+              item.name &&
+              item.downloadUrl?.length &&
+              isServerTrackMatch(item.name, item.primaryArtists || '', title, artist)
+            ) {
+              streamUrl =
+                item.downloadUrl.find((d) => d.quality === '320kbps')?.link ||
+                item.downloadUrl[item.downloadUrl.length - 1]?.link ||
+                null;
+              if (streamUrl) break;
+            }
+          }
+        }
+      } catch {
+        // Ignore JioSaavn errors
+      }
+    })(),
+    (async () => {
+      try {
+        const params = new URLSearchParams({
+          term: cleanQuery,
+          entity: 'song',
+          limit: '2',
+        });
+        const itunesResp = await fetch(
+          `https://itunes.apple.com/search?${params.toString()}`,
+        );
+        if (itunesResp.ok) {
+          const itData = (await itunesResp.json()) as {
+            results?: Array<{ previewUrl?: string; artworkUrl100?: string }>;
+          };
+          previewUrl = itData.results?.[0]?.previewUrl ?? null;
+          albumArt =
+            itData.results?.[0]?.artworkUrl100?.replace('100x100bb', '400x400bb') ??
+            null;
+        }
+      } catch {
+        // Ignore preview error
+      }
+    })(),
+  ]);
+
+  res.json({ videoIds, streamUrl, previewUrl, albumArt });
 });
 
 app.get('/api/music/lyrics', async (req, res) => {

@@ -7,7 +7,7 @@ import type {
   SpotifyTrack,
   SpotifyUserFeed,
 } from '../types/nimbus';
-import { SKY_STARTER_PLAYLISTS } from '../data/skyCatalog';
+import { SKY_STARTER_PLAYLISTS, parseSpotifyLink } from '../data/skyCatalog';
 
 const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize';
 const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
@@ -27,6 +27,15 @@ const SPOTIFY_SCOPES = [
 const PKCE_STATE_KEY = 'nimbus_pkce_state';
 const PKCE_VERIFIER_KEY = 'nimbus_pkce_verifier';
 const PKCE_SESSION_KEY = 'nimbus_pkce_session_v1';
+
+const PIPED_SEARCH_BASE = 'https://api.piped.private.coffee';
+const JIOSAAVN_SEARCH_BASE = 'https://jiosaavn-api-privatecvc2.vercel.app';
+const FEATURED_SPOTIFY_IDS = [
+  '37i9dQZF1DXcBWIGoYBM5M', // Today's Top Hits
+  '37i9dQZF1DWWQRwui0ExPn', // Lofi Beats
+  '37i9dQZF1DX4WYpdgoIcn6', // Chill Hits
+  '37i9dQZF1DX4sWSpwq3LiO', // Peaceful Piano
+];
 
 interface PkceSession {
   accessToken: string;
@@ -529,58 +538,60 @@ export async function fetchSpotifyPlaylistById(
   }
 
   const token = await getValidPkceToken();
-  if (!token) return null;
+  if (token) {
+    const res = await spotifyWebApiGet<{
+      id?: string;
+      uri?: string;
+      name?: string;
+      description?: string;
+      images?: Array<{ url?: string }>;
+      owner?: { display_name?: string };
+      tracks?: {
+        total?: number;
+        next?: string | null;
+        items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
+      };
+    }>(token, `/playlists/${encodeURIComponent(id)}`);
 
-  const res = await spotifyWebApiGet<{
-    id?: string;
-    uri?: string;
-    name?: string;
-    description?: string;
-    images?: Array<{ url?: string }>;
-    owner?: { display_name?: string };
-    tracks?: {
-      total?: number;
-      next?: string | null;
-      items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
-    };
-  }>(token, `/playlists/${encodeURIComponent(id)}`);
+    if (res.data?.id) {
+      const tracks: SpotifyTrack[] = [];
+      const collect = (
+        items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>,
+      ) => {
+        for (const entry of items ?? []) {
+          const t = normalizeSpotifyTrack(entry.track ?? entry.item);
+          if (t) tracks.push(t);
+        }
+      };
 
-  if (!res.data?.id) return null;
+      collect(res.data.tracks?.items);
+      let nextUrl = res.data.tracks?.next ?? null;
+      let pages = 0;
+      while (nextUrl && pages < 4) {
+        pages++;
+        const page = await spotifyWebApiGet<{
+          next?: string | null;
+          items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
+        }>(token, nextUrl);
+        if (!page.data) break;
+        collect(page.data.items);
+        nextUrl = page.data.next ?? null;
+      }
 
-  const tracks: SpotifyTrack[] = [];
-  const collect = (
-    items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>,
-  ) => {
-    for (const entry of items ?? []) {
-      const t = normalizeSpotifyTrack(entry.track ?? entry.item);
-      if (t) tracks.push(t);
+      return {
+        id: res.data.id,
+        uri: res.data.uri || `spotify:playlist:${res.data.id}`,
+        name: res.data.name || 'Spotify Playlist',
+        description: res.data.description || '',
+        imageUrl: res.data.images?.[0]?.url,
+        trackCount: res.data.tracks?.total ?? tracks.length,
+        ownerName: res.data.owner?.display_name || 'Spotify',
+        tracks,
+      };
     }
-  };
-
-  collect(res.data.tracks?.items);
-  let nextUrl = res.data.tracks?.next ?? null;
-  let pages = 0;
-  while (nextUrl && pages < 4) {
-    pages++;
-    const page = await spotifyWebApiGet<{
-      next?: string | null;
-      items?: Array<{ track?: RawSpotifyTrack | null; item?: RawSpotifyTrack | null }>;
-    }>(token, nextUrl);
-    if (!page.data) break;
-    collect(page.data.items);
-    nextUrl = page.data.next ?? null;
   }
 
-  return {
-    id: res.data.id,
-    uri: res.data.uri || `spotify:playlist:${res.data.id}`,
-    name: res.data.name || 'Spotify Playlist',
-    description: res.data.description || '',
-    imageUrl: res.data.images?.[0]?.url,
-    trackCount: res.data.tracks?.total ?? tracks.length,
-    ownerName: res.data.owner?.display_name || 'Spotify',
-    tracks,
-  };
+  return fetchStaticSpotifyEmbedViaMicrolink('playlist', id);
 }
 
 export async function fetchSpotifyArtistDetails(id: string): Promise<{
@@ -734,11 +745,168 @@ export async function createSpotifyUserPlaylist(
   };
 }
 
-// --- CORS-SAFE STATIC MUSIC & LYRICS SEARCH ---
+// --- CORS-SAFE STATIC FULL-LENGTH MUSIC, SPOTIFY EMBED & LYRICS ---
+
+function normalizeTokenText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isReasonableTrackMatch(
+  candidateTitle: string,
+  candidateArtist: string,
+  targetTitle: string,
+  targetArtist: string,
+): boolean {
+  const cTitle = normalizeTokenText(candidateTitle);
+  const tTitle = normalizeTokenText(targetTitle);
+  if (!cTitle || !tTitle) return false;
+
+  const titleMatched =
+    cTitle === tTitle ||
+    cTitle.includes(tTitle) ||
+    tTitle.includes(cTitle) ||
+    (() => {
+      const tWords = tTitle.split(' ').filter((w) => w.length >= 2);
+      if (tWords.length === 0) return false;
+      const matched = tWords.filter((w) => cTitle.includes(w));
+      return matched.length / tWords.length >= 0.75;
+    })();
+
+  if (!titleMatched) return false;
+
+  const cleanTargetArtist = normalizeTokenText(targetArtist);
+  const genericArtists = new Set(['', 'artist', 'spotify', 'unknown artist', 'nimbus']);
+  if (genericArtists.has(cleanTargetArtist)) return true;
+
+  const artistWords = cleanTargetArtist.split(' ').filter((w) => w.length >= 2);
+  if (artistWords.length === 0) return true;
+  const cAll = `${normalizeTokenText(candidateArtist)} ${cTitle}`;
+  return artistWords.some((w) => cAll.includes(w));
+}
+
+function extractVideoIdFromPipedUrl(url?: string): string | null {
+  if (!url) return null;
+  const m = /[?&]v=([A-Za-z0-9_-]{11})/.exec(url) || /\/([A-Za-z0-9_-]{11})$/.exec(url);
+  return m?.[1] ?? null;
+}
+
+async function searchPipedTracks(
+  q: string,
+  filter: 'music_songs' | 'videos',
+  limit = 16,
+  sourceTag = filter === 'videos' ? 'Creator / Edit' : 'Full Stream',
+): Promise<SpotifyTrack[]> {
+  try {
+    const params = new URLSearchParams({
+      q: q.slice(0, 140),
+      filter,
+    });
+    const resp = await fetch(`${PIPED_SEARCH_BASE}/search?${params.toString()}`);
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      items?: Array<{
+        url?: string;
+        title?: string;
+        uploaderName?: string;
+        duration?: number;
+        thumbnail?: string;
+      }>;
+    };
+
+    const results: SpotifyTrack[] = [];
+    const seen = new Set<string>();
+    for (const item of data.items ?? []) {
+      const vid = extractVideoIdFromPipedUrl(item.url);
+      if (!vid || seen.has(vid) || !item.title) continue;
+      if (typeof item.duration === 'number' && item.duration > 25 * 60) continue;
+      seen.add(vid);
+      results.push({
+        id: `yt_${vid}`,
+        uri: `nimbus:yt:${vid}`,
+        name: item.title,
+        artists: [item.uploaderName || 'Artist'],
+        album: filter === 'videos' ? 'Creator Upload & Edit' : 'Full Track',
+        albumArt: item.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+        durationMs: (item.duration && item.duration > 0 ? item.duration : 180) * 1000,
+        youtubeVideoId: vid,
+        previewUrl: null,
+        sourceTag,
+      });
+      if (results.length >= limit) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+async function searchJioSaavnTracks(
+  q: string,
+  limit = 14,
+): Promise<SpotifyTrack[]> {
+  try {
+    const params = new URLSearchParams({
+      query: q.slice(0, 120),
+      limit: String(limit),
+    });
+    const resp = await fetch(`${JIOSAAVN_SEARCH_BASE}/search/songs?${params.toString()}`);
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      data?: {
+        results?: Array<{
+          id?: string;
+          name?: string;
+          duration?: string | number;
+          primaryArtists?: string;
+          album?: { name?: string };
+          image?: Array<{ link?: string }>;
+          downloadUrl?: Array<{ quality?: string; link?: string }>;
+        }>;
+      };
+    };
+
+    return (data.data?.results ?? [])
+      .filter((item) => Boolean(item.id && item.name && item.downloadUrl?.length))
+      .map((item) => {
+        const downloads = item.downloadUrl ?? [];
+        const bestStream =
+          downloads.find((d) => d.quality === '320kbps')?.link ||
+          downloads[downloads.length - 1]?.link ||
+          null;
+        const images = item.image ?? [];
+        const bestImg = images[images.length - 1]?.link || images[0]?.link;
+        const durSec = Number(item.duration || 180);
+        const artistList = item.primaryArtists
+          ? item.primaryArtists.split(',').map((a) => a.trim()).filter(Boolean)
+          : ['Artist'];
+
+        return {
+          id: `saavn_${item.id}`,
+          uri: `nimbus:saavn:${item.id}`,
+          name: (item.name || 'Untitled').replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
+          artists: artistList,
+          album: item.album?.name || 'Single',
+          albumArt: bestImg,
+          durationMs: (Number.isFinite(durSec) && durSec > 0 ? durSec : 180) * 1000,
+          streamUrl: bestStream,
+          previewUrl: null,
+          sourceTag: 'Full Audio',
+        };
+      });
+  } catch {
+    return [];
+  }
+}
 
 async function searchAudiusTracks(
   q: string,
-  limit = 16,
+  limit = 14,
 ): Promise<SpotifyTrack[]> {
   try {
     const params = new URLSearchParams({
@@ -782,7 +950,7 @@ async function searchAudiusTracks(
 
 async function searchItunesTracks(
   q: string,
-  limit = 16,
+  limit = 8,
 ): Promise<SpotifyTrack[]> {
   try {
     const params = new URLSearchParams({
@@ -837,8 +1005,9 @@ export async function searchCatalogTracks(
 
   if (scope === 'official') {
     const token = await getValidPkceToken();
-    const [itunes, spTracks] = await Promise.all([
-      searchItunesTracks(q, 20),
+    const [jio, pipedSongs, spTracks] = await Promise.all([
+      searchJioSaavnTracks(q, 14),
+      searchPipedTracks(q, 'music_songs', 14, 'Official / Full'),
       token
         ? spotifyWebApiGet<{ tracks?: { items?: RawSpotifyTrack[] } }>(
             token,
@@ -850,26 +1019,53 @@ export async function searchCatalogTracks(
           )
         : Promise.resolve([]),
     ]);
-    return [...spTracks, ...itunes].slice(0, 26);
+    return [...spTracks, ...jio, ...pipedSongs].slice(0, 28);
   }
 
   if (scope === 'creators') {
-    return searchAudiusTracks(q, 24);
+    const hasModifier = /remix|cover|edit|slowed|reverb|acoustic|mashup|nightcore|instrumental|version|recreated|lofi|piano|violin/i.test(
+      q,
+    );
+    const creatorQ = hasModifier ? q : `${q} cover remix edit`;
+    const [pipedDirect, pipedEdits, audius] = await Promise.all([
+      searchPipedTracks(q, 'videos', 12, 'Creator / Edit'),
+      hasModifier ? Promise.resolve([]) : searchPipedTracks(creatorQ, 'videos', 12, 'Creator / Edit'),
+      searchAudiusTracks(q, 10),
+    ]);
+    const seen = new Set<string>();
+    const out: SpotifyTrack[] = [];
+    for (const t of [...pipedEdits, ...pipedDirect, ...audius]) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      out.push(t);
+    }
+    return out.slice(0, 28);
   }
 
-  const [audiusTracks, itunesTracks] = await Promise.all([
-    searchAudiusTracks(q, 16),
-    searchItunesTracks(q, 12),
+  const [jioTracks, pipedSongs, pipedVideos, audiusTracks] = await Promise.all([
+    searchJioSaavnTracks(q, 10),
+    searchPipedTracks(q, 'music_songs', 10, 'Full Stream'),
+    searchPipedTracks(q, 'videos', 8, 'Creator / Edit'),
+    searchAudiusTracks(q, 8),
   ]);
 
   const combined: SpotifyTrack[] = [];
-  const maxLen = Math.max(audiusTracks.length, itunesTracks.length);
+  const seen = new Set<string>();
+  const maxLen = Math.max(
+    jioTracks.length,
+    pipedSongs.length,
+    pipedVideos.length,
+    audiusTracks.length,
+  );
   for (let i = 0; i < maxLen; i++) {
-    if (i < 2 && itunesTracks[i]) combined.push(itunesTracks[i]);
-    if (audiusTracks[i]) combined.push(audiusTracks[i]);
-    if (i >= 2 && itunesTracks[i]) combined.push(itunesTracks[i]);
+    for (const candidate of [jioTracks[i], pipedSongs[i], pipedVideos[i], audiusTracks[i]]) {
+      if (candidate && !seen.has(candidate.id)) {
+        seen.add(candidate.id);
+        combined.push(candidate);
+      }
+    }
   }
-  return combined.slice(0, 28);
+  return combined.slice(0, 30);
 }
 
 export async function resolveFullTrackStream(
@@ -883,6 +1079,7 @@ export async function resolveFullTrackStream(
   const params = new URLSearchParams({ title, artist });
   const backend = await fetchBackendJson<{
     videoIds?: string[];
+    streamUrl?: string | null;
     previewUrl?: string | null;
   }>(`/api/music/full-stream?${params.toString()}`);
 
@@ -891,22 +1088,143 @@ export async function resolveFullTrackStream(
       videoIds: Array.isArray(backend.data.videoIds)
         ? backend.data.videoIds
         : [],
+      streamUrl: backend.data.streamUrl ?? null,
       previewUrl: backend.data.previewUrl ?? null,
     };
   }
 
-  // Static GitHub Pages fallback: check Audius full-length stream + iTunes preview
-  const q = `${title} ${artist}`.trim();
-  const [audiusMatches, itunesMatches] = await Promise.all([
-    searchAudiusTracks(q, 3),
-    searchItunesTracks(q, 2),
+  // Static GitHub Pages: resolve full-length streams via Piped (YouTube) & verified JioSaavn 320kbps MP4
+  const cleanQuery = `${title} ${artist}`.trim();
+  const [pipedSongs, pipedVideos, jioMatches, itunesMatches] = await Promise.all([
+    searchPipedTracks(`${cleanQuery} audio`, 'music_songs', 4),
+    searchPipedTracks(`${cleanQuery} audio`, 'videos', 3),
+    searchJioSaavnTracks(cleanQuery, 3),
+    searchItunesTracks(cleanQuery, 2),
   ]);
 
+  const videoIds: string[] = [];
+  for (const item of [...pipedSongs, ...pipedVideos]) {
+    if (item.youtubeVideoId && !videoIds.includes(item.youtubeVideoId)) {
+      videoIds.push(item.youtubeVideoId);
+      if (videoIds.length >= 4) break;
+    }
+  }
+
+  const verifiedJio = jioMatches.find((m) =>
+    isReasonableTrackMatch(m.name, m.artists.join(' '), title, artist),
+  );
+
   return {
-    videoIds: [],
-    streamUrl: audiusMatches[0]?.streamUrl ?? null,
+    videoIds,
+    streamUrl: verifiedJio?.streamUrl ?? null,
     previewUrl: itunesMatches[0]?.previewUrl ?? null,
   };
+}
+
+interface MicrolinkEmbedEntity {
+  type?: string;
+  id?: string;
+  uri?: string;
+  name?: string;
+  title?: string;
+  subtitle?: string;
+  description?: string;
+  coverArt?: { sources?: Array<{ url?: string }> };
+  visualIdentity?: { image?: Array<{ url?: string }> };
+  trackList?: Array<{
+    uri?: string;
+    uid?: string;
+    title?: string;
+    subtitle?: string;
+    duration?: number;
+    audioPreview?: { url?: string } | null;
+  }>;
+}
+
+async function fetchStaticSpotifyEmbedViaMicrolink(
+  type: 'playlist' | 'album',
+  id: string,
+): Promise<SpotifyPlaylist | null> {
+  try {
+    const embedUrl = `https://open.spotify.com/embed/${type}/${encodeURIComponent(id)}`;
+    const apiUrl = `https://api.microlink.io/?url=${encodeURIComponent(embedUrl)}&data.nextData.selector=%23__NEXT_DATA__`;
+    const resp = await fetch(apiUrl);
+    if (!resp.ok) return null;
+
+    const payload = (await resp.json()) as {
+      data?: {
+        title?: string;
+        image?: { url?: string };
+        nextData?:
+          | string
+          | {
+              props?: {
+                pageProps?: {
+                  state?: {
+                    data?: {
+                      entity?: MicrolinkEmbedEntity;
+                    };
+                  };
+                };
+              };
+            };
+      };
+    };
+
+    const nextObj =
+      typeof payload.data?.nextData === 'string'
+        ? (JSON.parse(payload.data.nextData) as {
+            props?: { pageProps?: { state?: { data?: { entity?: MicrolinkEmbedEntity } } } };
+          })
+        : payload.data?.nextData;
+
+    const entity = nextObj?.props?.pageProps?.state?.data?.entity;
+    if (!entity || !Array.isArray(entity.trackList) || entity.trackList.length === 0) {
+      return null;
+    }
+
+    const coverUrl =
+      entity.visualIdentity?.image?.[0]?.url ||
+      entity.coverArt?.sources?.[0]?.url ||
+      payload.data?.image?.url;
+    const playlistName = entity.name || entity.title || payload.data?.title || `Spotify ${type}`;
+
+    const tracks: SpotifyTrack[] = entity.trackList.map((item, idx) => {
+      const uriParts = item.uri?.split(':') ?? [];
+      const trackId = uriParts[uriParts.length - 1] || `${id}_${idx}`;
+      const artists = item.subtitle
+        ? item.subtitle.split(',').map((s) => s.trim()).filter(Boolean)
+        : ['Artist'];
+
+      return {
+        id: trackId,
+        uri: item.uri || `spotify:track:${trackId}`,
+        name: item.title || `Track ${idx + 1}`,
+        artists,
+        album: playlistName,
+        albumArt: coverUrl,
+        durationMs: item.duration ?? 180000,
+        previewUrl: item.audioPreview?.url ?? null,
+        sourceTag: 'Spotify',
+      };
+    });
+
+    return {
+      id,
+      uri: entity.uri || `spotify:${type}:${id}`,
+      name: playlistName,
+      description:
+        entity.subtitle ||
+        entity.description ||
+        `Imported from Spotify (${tracks.length} songs)`,
+      imageUrl: coverUrl,
+      trackCount: tracks.length,
+      ownerName: entity.subtitle || 'Spotify',
+      tracks,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchFeaturedPlaylists(): Promise<SpotifyPlaylist[]> {
@@ -917,10 +1235,20 @@ export async function fetchFeaturedPlaylists(): Promise<SpotifyPlaylist[]> {
     return backend.data.playlists;
   }
 
-  // Static fallback builds rich playlists dynamically using CORS-safe catalogs
+  // Static mode: retrieve real featured Spotify playlists directly via public embed reader
+  const fetched = await Promise.all(
+    FEATURED_SPOTIFY_IDS.map((pid) => fetchStaticSpotifyEmbedViaMicrolink('playlist', pid)),
+  );
+  const validSpotify = fetched.filter((p): p is SpotifyPlaylist =>
+    Boolean(p && p.tracks && p.tracks.length > 0),
+  );
+  if (validSpotify.length > 0) {
+    return validSpotify;
+  }
+
   const [lofiTracks, popTracks] = await Promise.all([
-    searchAudiusTracks('lofi chill beats', 8),
-    searchItunesTracks('chill pop hits', 8),
+    searchPipedTracks('lofi chill beats study', 'music_songs', 10, 'Full Stream'),
+    searchJioSaavnTracks('top chill pop hits', 10),
   ]);
 
   const dynamicFeatured: SpotifyPlaylist[] = [];
@@ -929,7 +1257,7 @@ export async function fetchFeaturedPlaylists(): Promise<SpotifyPlaylist[]> {
       id: 'sky-lofi-clouds',
       uri: 'nimbus:playlist:sky-lofi-clouds',
       name: 'Lofi Cloud Drift',
-      description: 'Full-length creator beats & ambient chill sessions.',
+      description: 'Full-length beats & ambient chill sessions.',
       imageUrl: lofiTracks[0].albumArt,
       trackCount: lofiTracks.length,
       ownerName: 'Nimbus Sky',
@@ -978,26 +1306,41 @@ export async function importPublicSpotifyLink(
         };
   }
 
-  if (!type || !id) {
+  // Resolve spotify.link / spoti.fi short links in static mode via Microlink redirect follow
+  let resolvedType = type;
+  let resolvedId = id;
+  if ((!resolvedType || !resolvedId) && rawUrl) {
+    try {
+      const ml = await fetch(
+        `https://api.microlink.io/?url=${encodeURIComponent(rawUrl)}`,
+      ).then((r) => r.json() as Promise<{ data?: { url?: string } }>);
+      if (ml.data?.url) {
+        const parsed = parseSpotifyLink(ml.data.url);
+        if (parsed) {
+          resolvedType = parsed.type;
+          resolvedId = parsed.id;
+        }
+      }
+    } catch {
+      // Handled below
+    }
+  }
+
+  if (!resolvedType || !resolvedId) {
     return {
       ok: false,
       error:
-        'Paste a full open.spotify.com/playlist/..., /album/..., or /track/... URL when using static GitHub Pages.',
+        'Paste a valid open.spotify.com/playlist/..., /album/..., or /track/... URL.',
     };
   }
 
-  // Static GitHub Pages: use authenticated Spotify PKCE token for exact playlist/album/track tracks
+  // 1. If optionally signed in via PKCE, try authenticated Spotify Web API first (private + >100 tracks)
   const token = await getValidPkceToken();
   if (token) {
-    if (type === 'playlist') {
-      const pl = await fetchSpotifyPlaylistById(id);
+    if (resolvedType === 'playlist') {
+      const pl = await fetchSpotifyPlaylistById(resolvedId);
       if (pl && (pl.tracks?.length ?? 0) > 0) return { ok: true, playlist: pl };
-      return {
-        ok: false,
-        error:
-          'Could not read tracks from this Spotify playlist. Make sure it is public or owned by your Spotify account.',
-      };
-    } else if (type === 'album') {
+    } else if (resolvedType === 'album') {
       const albRes = await spotifyWebApiGet<{
         id?: string;
         uri?: string;
@@ -1005,7 +1348,7 @@ export async function importPublicSpotifyLink(
         images?: Array<{ url?: string }>;
         artists?: Array<{ name?: string }>;
         tracks?: { total?: number; next?: string | null; items?: RawSpotifyTrack[] };
-      }>(token, `/albums/${encodeURIComponent(id)}`);
+      }>(token, `/albums/${encodeURIComponent(resolvedId)}`);
       if (albRes.data?.id) {
         const albumArt = albRes.data.images?.[0]?.url;
         const albumName = albRes.data.name || 'Spotify Album';
@@ -1044,17 +1387,17 @@ export async function importPublicSpotifyLink(
           };
         }
       }
-    } else if (type === 'track') {
+    } else if (resolvedType === 'track') {
       const trRes = await spotifyWebApiGet<RawSpotifyTrack>(
         token,
-        `/tracks/${encodeURIComponent(id)}`,
+        `/tracks/${encodeURIComponent(resolvedId)}`,
       );
       const track = normalizeSpotifyTrack(trRes.data);
       if (track) {
         return {
           ok: true,
           playlist: {
-            id,
+            id: resolvedId,
             uri: track.uri,
             name: track.name,
             imageUrl: track.albumArt,
@@ -1067,11 +1410,63 @@ export async function importPublicSpotifyLink(
     }
   }
 
-  return {
-    ok: false,
-    error:
-      'Sign in with Spotify Login above to import exact songs from Spotify playlists on GitHub Pages (never guesses random tracks).',
-  };
+  // 2. No login required: read the exact Spotify embed trackList via CORS-safe embed extractor
+  if (resolvedType === 'playlist' || resolvedType === 'album') {
+    const embedPl = await fetchStaticSpotifyEmbedViaMicrolink(resolvedType, resolvedId);
+    if (embedPl && (embedPl.tracks?.length ?? 0) > 0) {
+      return { ok: true, playlist: embedPl };
+    }
+    return {
+      ok: false,
+      error:
+        'Could not retrieve songs for this Spotify link. Make sure the playlist is Public (private or personalized mixes require Login).',
+    };
+  }
+
+  // Single Spotify track link without login -> oEmbed metadata + exact full-song resolution
+  try {
+    const oembedResp = await fetch(
+      `https://open.spotify.com/oembed?url=${encodeURIComponent(`https://open.spotify.com/track/${resolvedId}`)}`,
+    );
+    if (!oembedResp.ok) {
+      return { ok: false, error: 'Could not retrieve this Spotify track link.' };
+    }
+    const meta = (await oembedResp.json()) as {
+      title?: string;
+      thumbnail_url?: string;
+    };
+    const title = meta.title || 'Spotify Track';
+    const [jio, piped] = await Promise.all([
+      searchJioSaavnTracks(title, 2),
+      searchPipedTracks(title, 'music_songs', 2),
+    ]);
+    const matchedTrack: SpotifyTrack = {
+      id: resolvedId,
+      uri: `spotify:track:${resolvedId}`,
+      name: title,
+      artists: jio[0]?.artists || piped[0]?.artists || ['Spotify'],
+      album: title,
+      albumArt: meta.thumbnail_url || jio[0]?.albumArt || piped[0]?.albumArt,
+      durationMs: jio[0]?.durationMs || piped[0]?.durationMs || 180000,
+      streamUrl: jio[0]?.streamUrl ?? null,
+      youtubeVideoId: piped[0]?.youtubeVideoId,
+      sourceTag: 'Spotify',
+    };
+    return {
+      ok: true,
+      playlist: {
+        id: resolvedId,
+        uri: `spotify:track:${resolvedId}`,
+        name: title,
+        imageUrl: matchedTrack.albumArt,
+        trackCount: 1,
+        ownerName: matchedTrack.artists[0] || 'Spotify',
+        tracks: [matchedTrack],
+      },
+    };
+  } catch {
+    return { ok: false, error: 'Could not import this Spotify link.' };
+  }
 }
 
 export async function fetchTrackLyrics(

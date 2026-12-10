@@ -43,10 +43,13 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
   const popupRef = useRef<Window | null>(null);
   const pollRef = useRef<number | null>(null);
   const pkceInFlightRef = useRef(false);
+  const handledPkceStatesRef = useRef<Set<string>>(new Set());
   const onStatusChangedRef = useRef(onStatusChanged);
   const onShowToastRef = useRef(onShowToast);
   onStatusChangedRef.current = onStatusChanged;
   onShowToastRef.current = onShowToast;
+
+  const effectiveConfigured = configured || Boolean(getPublicSpotifyClientId());
 
   const stopPolling = useCallback(() => {
     if (pollRef.current !== null) {
@@ -64,6 +67,49 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
       return null;
     }
   }, []);
+
+  const handlePkcePayload = useCallback(
+    async (code: string, state: string) => {
+      if (!code || !state) {
+        setBusy(false);
+        setAuthIssue('Spotify returned an incomplete PKCE authorization response.');
+        return;
+      }
+      if (handledPkceStatesRef.current.has(state)) return;
+      handledPkceStatesRef.current.add(state);
+
+      stopPolling();
+      popupRef.current = null;
+      pkceInFlightRef.current = true;
+      try {
+        const exchange = await exchangeStaticPkceCode(
+          code,
+          state,
+          getPublicSpotifyClientId(),
+        );
+        if (!exchange.ok) {
+          setBusy(false);
+          setAuthIssue(exchange.error || 'Spotify PKCE sign-in failed.');
+          return;
+        }
+        const status = await recheckAuthStatus();
+        setBusy(false);
+        if (status?.connected) {
+          setAuthIssue(null);
+          onShowToastRef.current(
+            `Signed in as ${status.profile?.displayName || 'Spotify Listener'}`,
+          );
+        } else {
+          setAuthIssue(
+            status?.authError || 'Could not load Spotify profile after PKCE exchange.',
+          );
+        }
+      } finally {
+        pkceInFlightRef.current = false;
+      }
+    },
+    [recheckAuthStatus, stopPolling],
+  );
 
   useEffect(() => {
     const onMessage = async (event: MessageEvent) => {
@@ -87,42 +133,9 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
           );
         }
       } else if (event.data?.type === 'OAUTH_PKCE_CODE') {
-        stopPolling();
-        popupRef.current = null;
         const code = typeof event.data?.code === 'string' ? event.data.code : '';
         const state = typeof event.data?.state === 'string' ? event.data.state : '';
-        if (!code || !state) {
-          setBusy(false);
-          setAuthIssue('Spotify returned an incomplete PKCE authorization response.');
-          return;
-        }
-        pkceInFlightRef.current = true;
-        try {
-          const exchange = await exchangeStaticPkceCode(
-            code,
-            state,
-            getPublicSpotifyClientId(),
-          );
-          if (!exchange.ok) {
-            setBusy(false);
-            setAuthIssue(exchange.error || 'Spotify PKCE sign-in failed.');
-            return;
-          }
-          const status = await recheckAuthStatus();
-          setBusy(false);
-          if (status?.connected) {
-            setAuthIssue(null);
-            onShowToastRef.current(
-              `Signed in as ${status.profile?.displayName || 'Spotify Listener'}`,
-            );
-          } else {
-            setAuthIssue(
-              status?.authError || 'Could not load Spotify profile after PKCE exchange.',
-            );
-          }
-        } finally {
-          pkceInFlightRef.current = false;
-        }
+        await handlePkcePayload(code, state);
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
@@ -136,14 +149,37 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
     };
 
     window.addEventListener('message', onMessage);
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel('nimbus_pkce_channel');
+      channel.onmessage = (ev: MessageEvent) => {
+        if (ev.data?.type === 'OAUTH_PKCE_CODE') {
+          const code = typeof ev.data?.code === 'string' ? ev.data.code : '';
+          const state = typeof ev.data?.state === 'string' ? ev.data.state : '';
+          void handlePkcePayload(code, state);
+        } else if (ev.data?.type === 'OAUTH_AUTH_ERROR') {
+          stopPolling();
+          popupRef.current = null;
+          setBusy(false);
+          const errText =
+            typeof ev.data?.error === 'string' && ev.data.error.trim()
+              ? ev.data.error
+              : 'Spotify sign-in was cancelled or denied.';
+          setAuthIssue(errText);
+        }
+      };
+    }
+
     return () => {
       window.removeEventListener('message', onMessage);
+      channel?.close();
       stopPolling();
     };
-  }, [recheckAuthStatus, stopPolling]);
+  }, [handlePkcePayload, recheckAuthStatus, stopPolling]);
 
   const handleConnect = async () => {
-    if (!configured) {
+    if (!effectiveConfigured) {
       setSetupInfoOpen(true);
       return;
     }
@@ -274,8 +310,8 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
       <CloudModal
         open={setupInfoOpen}
         onClose={() => setSetupInfoOpen(false)}
-        title="Connect Spotify Account"
-        subtitle="Add your Spotify Developer App credentials to enable personal playlists, liked songs, and tailored feeds."
+        title="Optional Spotify Account Login"
+        subtitle="Public Spotify playlists import and play without logging in. Sign in only if you want private playlists or personal feeds."
         maxWidthClass="max-w-lg"
       >
         <div className="space-y-4 text-sm text-[#2A4C6E]">
@@ -285,7 +321,8 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
               <span>Redirect URI for Spotify Developer Dashboard</span>
             </div>
             <p className="text-xs leading-relaxed">
-              In your Spotify Developer App settings, register this exact Redirect URI:
+              In your Spotify Developer App settings, register this exact Redirect URI and add
+              your Spotify email under User Management (required in Development Mode):
             </p>
             <code className="block text-xs bg-white px-3 py-2 rounded-2xl border border-[#CBEBFF] text-[#0F2942] break-all select-all">
               {redirectUriHint}
@@ -294,10 +331,11 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
 
           {staticMode ? (
             <p className="text-xs leading-relaxed">
-              For GitHub Pages static hosting, Nimbus uses public secret-free PKCE OAuth. Set{' '}
-              <span className="font-semibold text-[#0F2942]">VITE_SPOTIFY_CLIENT_ID</span> in your
+              For GitHub Pages static hosting, Nimbus uses secret-free PKCE OAuth. Save{' '}
+              <span className="font-semibold text-[#0F2942]">VITE_SPOTIFY_CLIENT_ID</span> under
               GitHub Repository Settings &rarr; Secrets and variables &rarr; Actions &rarr; Variables,
-              then re-run the Pages deploy workflow.
+              then <span className="font-semibold text-[#0F2942]">re-run the Deploy workflow</span>{' '}
+              so Vite bundles it into your site.
             </p>
           ) : (
             <p className="text-xs leading-relaxed">
