@@ -2,9 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type { AmbientConfig } from '../types/nimbus';
+import {
+  TIME_AROMA_PROFILES,
+  resolveTimeAroma,
+  type TimeAromaId,
+} from '../utils/timeAroma';
 
 interface CloudSkyBackgroundProps {
   ambient: AmbientConfig;
+  activeAroma?: TimeAromaId;
   isPlaying?: boolean;
   customBgUrl: string | null;
   customBgType: 'image' | 'video' | null;
@@ -27,6 +33,30 @@ const isSoftwareWebGL = (() => {
 
 // Pre-allocated scratch helpers (zero GC inside animation loop)
 const _dummyObj = new THREE.Object3D();
+const _targetColor = new THREE.Color();
+const _targetPos = new THREE.Vector3();
+
+function createCelestialGlowTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const c = size / 2;
+    const grad = ctx.createRadialGradient(c, c, 2, c, c, c);
+    grad.addColorStop(0, 'rgba(255, 255, 255, 0.96)');
+    grad.addColorStop(0.24, 'rgba(255, 248, 232, 0.72)');
+    grad.addColorStop(0.55, 'rgba(255, 224, 188, 0.24)');
+    grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
 
 function createProceduralCloudTexture(): THREE.CanvasTexture {
   const size = 256;
@@ -103,6 +133,7 @@ interface SkyPearl {
 
 export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
   ambient,
+  activeAroma: propAroma,
   isPlaying = false,
   customBgUrl,
   customBgType,
@@ -114,17 +145,15 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
 
-  const skyPalette = useMemo(() => {
-    switch (ambient.sceneId) {
-      case 'cloud-mist':
-        return 'linear-gradient(180deg, #76C2EA 0%, #BCE8FF 52%, #EFF8FF 100%)';
-      case 'cloud-horizon':
-        return 'linear-gradient(180deg, #4BA8DF 0%, #96DAFF 50%, #E2F4FF 100%)';
-      case 'cloud-daylight':
-      default:
-        return 'linear-gradient(180deg, #5BB4E6 0%, #A6E0FF 54%, #E6F6FF 100%)';
-    }
-  }, [ambient.sceneId]);
+  const activeAroma: TimeAromaId = useMemo(
+    () => propAroma ?? resolveTimeAroma(ambient.timeAroma ?? 'auto'),
+    [propAroma, ambient.timeAroma],
+  );
+  const activeAromaRef = useRef<TimeAromaId>(activeAroma);
+  activeAromaRef.current = activeAroma;
+  const aromaProfile = TIME_AROMA_PROFILES[activeAroma];
+
+  const skyPalette = aromaProfile.skyGradient;
 
   useEffect(() => {
     const container = mountRef.current;
@@ -151,8 +180,9 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
 
+    const initialProfile = TIME_AROMA_PROFILES[activeAromaRef.current];
     const scene = new THREE.Scene();
-    scene.fog = new THREE.FogExp2('#d8f1ff', 0.014);
+    scene.fog = new THREE.FogExp2(initialProfile.fogColor, 0.014);
 
     // Procedural Studio PBR Environment Reflection
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -168,19 +198,52 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
     );
     camera.position.set(0, 0.4, 15.5);
 
-    // Warm/Cool Lighting Rig
-    const hemiLight = new THREE.HemisphereLight('#ffffff', '#8ed5f8', 1.35);
+    // Warm/Cool Time-Adaptive Lighting Rig
+    const hemiLight = new THREE.HemisphereLight(
+      initialProfile.hemiSky,
+      initialProfile.hemiGround,
+      initialProfile.hemiIntensity,
+    );
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight('#fff6e5', 1.65);
-    keyLight.position.set(10, 14, 12);
+    const keyLight = new THREE.DirectionalLight(
+      initialProfile.keyColor,
+      initialProfile.keyIntensity,
+    );
+    keyLight.position.set(...initialProfile.keyPosition);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight('#80d4ff', 0.85);
+    const rimLight = new THREE.DirectionalLight(
+      initialProfile.rimColor,
+      initialProfile.rimIntensity,
+    );
     rimLight.position.set(-12, -4, -10);
     scene.add(rimLight);
 
-    const disposables: Array<{ dispose: () => void }> = [envTex];
+    // Subtle Sun / Moon Celestial Horizon Glow
+    const celestialTex = createCelestialGlowTexture();
+    const celestialMat = new THREE.SpriteMaterial({
+      map: celestialTex,
+      color: initialProfile.keyColor,
+      transparent: true,
+      opacity: 0.86,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const celestialSprite = new THREE.Sprite(celestialMat);
+    celestialSprite.scale.set(22, 22, 1);
+    celestialSprite.position.set(
+      initialProfile.keyPosition[0] * 1.4,
+      initialProfile.keyPosition[1] * 0.72,
+      -26,
+    );
+    scene.add(celestialSprite);
+
+    const disposables: Array<{ dispose: () => void }> = [
+      envTex,
+      celestialTex,
+      celestialMat,
+    ];
 
     // 1. COMPOSITE 3D VOLUMETRIC SCULPTED CLOUD ISLANDS (8 groups, 6 puffs each)
     const cloud3DGeo = new THREE.IcosahedronGeometry(1, 2);
@@ -478,6 +541,19 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
     let frameId = 0;
     let disposed = false;
     let musicEnergy = 0;
+    const pointerTarget = { x: 0, y: 0 };
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (prefersReducedMotion) return;
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      pointerTarget.x = (e.clientX / w - 0.5) * 2;
+      pointerTarget.y = (0.5 - e.clientY / h) * 2;
+    };
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
 
     const afterDraw = (cb: () => void) => {
       if (!renderer || disposed) return;
@@ -506,6 +582,91 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
       timer.update(now ?? performance.now());
       const dt = Math.min(timer.getDelta(), 0.1);
       const elapsed = timer.getElapsed();
+
+      // Gentle 3D camera parallax glide following cursor
+      if (!prefersReducedMotion) {
+        camera.position.x = THREE.MathUtils.damp(
+          camera.position.x,
+          pointerTarget.x * 1.15,
+          2.6,
+          dt,
+        );
+        camera.position.y = THREE.MathUtils.damp(
+          camera.position.y,
+          0.4 + pointerTarget.y * 0.65,
+          2.6,
+          dt,
+        );
+        camera.lookAt(0, 0.15, 0);
+      }
+
+      // Smoothly transition sky lighting, fog, clouds, rings & celestial glow to active time-of-day aroma
+      const targetProfile = TIME_AROMA_PROFILES[activeAromaRef.current];
+      const aromaLerp = 1 - Math.exp(-1.9 * dt);
+      if (scene.fog instanceof THREE.FogExp2) {
+        _targetColor.set(targetProfile.fogColor);
+        scene.fog.color.lerp(_targetColor, aromaLerp);
+      }
+      _targetColor.set(targetProfile.hemiSky);
+      hemiLight.color.lerp(_targetColor, aromaLerp);
+      _targetColor.set(targetProfile.hemiGround);
+      hemiLight.groundColor.lerp(_targetColor, aromaLerp);
+      hemiLight.intensity = THREE.MathUtils.lerp(
+        hemiLight.intensity,
+        targetProfile.hemiIntensity,
+        aromaLerp,
+      );
+
+      _targetColor.set(targetProfile.keyColor);
+      keyLight.color.lerp(_targetColor, aromaLerp);
+      keyLight.intensity = THREE.MathUtils.lerp(
+        keyLight.intensity,
+        targetProfile.keyIntensity,
+        aromaLerp,
+      );
+      _targetPos.set(...targetProfile.keyPosition);
+      keyLight.position.lerp(_targetPos, aromaLerp);
+
+      celestialMat.color.lerp(_targetColor, aromaLerp);
+      _targetPos.set(
+        targetProfile.keyPosition[0] * 1.4,
+        targetProfile.keyPosition[1] * 0.72,
+        -26,
+      );
+      celestialSprite.position.lerp(_targetPos, aromaLerp);
+      const celestialScale = 21 + Math.sin(elapsed * 0.45) * 0.8 + musicEnergy * 1.4;
+      celestialSprite.scale.set(celestialScale, celestialScale, 1);
+
+      _targetColor.set(targetProfile.rimColor);
+      rimLight.color.lerp(_targetColor, aromaLerp);
+      rimLight.intensity = THREE.MathUtils.lerp(
+        rimLight.intensity,
+        targetProfile.rimIntensity,
+        aromaLerp,
+      );
+
+      _targetColor.set(targetProfile.cloudPrimary);
+      cloud3DMat.color.lerp(_targetColor, aromaLerp);
+      _targetColor.set(targetProfile.cloudEmissive);
+      cloud3DMat.emissive.lerp(_targetColor, aromaLerp);
+      _targetColor.set(targetProfile.cloudAccent);
+      cloudAccentMat.color.lerp(_targetColor, aromaLerp);
+      _targetColor.set(targetProfile.cloudAccentEmissive);
+      cloudAccentMat.emissive.lerp(_targetColor, aromaLerp);
+
+      _targetColor.set(targetProfile.ringEmissive);
+      skyRingMat.emissive.lerp(_targetColor, aromaLerp);
+      noteMat.emissive.lerp(_targetColor, aromaLerp);
+      _targetColor.set(targetProfile.ringAccentEmissive);
+      ringAccentMat.emissive.lerp(_targetColor, aromaLerp);
+      gemMat.emissive.lerp(_targetColor, aromaLerp);
+      _targetColor.set(targetProfile.pearlEmissive);
+      pearlMat.emissive.lerp(_targetColor, aromaLerp);
+
+      _targetColor.set(targetProfile.spriteTint);
+      for (let i = 0; i < puffs.length; i++) {
+        puffs[i].sprite.material.color.lerp(_targetColor, aromaLerp);
+      }
 
       // Smoothly ramp audio-reactive animation energy when a song is playing
       musicEnergy = THREE.MathUtils.damp(
@@ -647,6 +808,7 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('pointermove', handlePointerMove);
       canvasEl.removeEventListener('webglcontextlost', onContextLost);
       canvasEl.removeEventListener('webglcontextrestored', onContextRestored);
 
@@ -664,7 +826,7 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
   return (
     <div
       aria-hidden="true"
-      className="fixed inset-0 z-0 overflow-hidden pointer-events-none select-none"
+      className="fixed inset-0 z-0 overflow-hidden pointer-events-none select-none transition-all duration-1000"
       style={{ background: skyPalette }}
     >
       {customBgUrl && customBgType === 'image' && (
@@ -692,11 +854,12 @@ export const CloudSkyBackground: React.FC<CloudSkyBackgroundProps> = ({
         <div ref={mountRef} className="absolute inset-0 w-full h-full" />
       )}
 
-      {/* Atmospheric fog veil */}
+      {/* Atmospheric time-of-day fog veil */}
       <div
-        className="absolute inset-0 transition-all duration-300"
+        className="absolute inset-0 transition-all duration-700"
         style={{
-          background: `linear-gradient(180deg, rgba(255,255,255,${fogTintAlpha * 0.45}) 0%, rgba(235,248,255,${fogTintAlpha}) 100%)`,
+          background: `linear-gradient(180deg, ${aromaProfile.fogVeilTop} 0%, ${aromaProfile.fogVeilBottom} 100%)`,
+          opacity: Math.max(0.18, Math.min(1, fogTintAlpha * 2.4)),
           backdropFilter: fogBlurPx > 0 ? `blur(${fogBlurPx}px)` : undefined,
           WebkitBackdropFilter: fogBlurPx > 0 ? `blur(${fogBlurPx}px)` : undefined,
         }}

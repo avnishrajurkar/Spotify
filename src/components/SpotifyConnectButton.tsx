@@ -1,20 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import {
   AlertCircle,
   CheckCircle2,
+  Cookie,
   ExternalLink,
+  KeyRound,
   LogIn,
   LogOut,
-  Sparkles,
 } from 'lucide-react';
 import {
-  beginAuthPopupUrl,
-  exchangeStaticPkceCode,
-  getAuthStatus,
-  getPublicSpotifyClientId,
-  getStaticRedirectUri,
-  isStaticHostingMode,
+  loginWithSpotifyTokenOrCookie,
   logoutAuth,
 } from '../services/nimbusMusicClient';
 import type { AccountProfile } from '../types/nimbus';
@@ -33,205 +29,35 @@ interface SpotifyConnectButtonProps {
 
 export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
   profile,
-  configured,
   onStatusChanged,
   onShowToast,
 }) => {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [credentialInput, setCredentialInput] = useState('');
   const [busy, setBusy] = useState(false);
-  const [setupInfoOpen, setSetupInfoOpen] = useState(false);
-  const [authIssue, setAuthIssue] = useState<string | null>(null);
-  const popupRef = useRef<Window | null>(null);
-  const pollRef = useRef<number | null>(null);
-  const pkceInFlightRef = useRef(false);
-  const handledPkceStatesRef = useRef<Set<string>>(new Set());
-  const onStatusChangedRef = useRef(onStatusChanged);
-  const onShowToastRef = useRef(onShowToast);
-  onStatusChangedRef.current = onStatusChanged;
-  onShowToastRef.current = onShowToast;
+  const [authError, setAuthError] = useState<string | null>(null);
 
-  const effectiveConfigured = configured || Boolean(getPublicSpotifyClientId());
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = credentialInput.trim();
+    if (!cleaned || busy) return;
 
-  const stopPolling = useCallback(() => {
-    if (pollRef.current !== null) {
-      window.clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-  }, []);
-
-  const recheckAuthStatus = useCallback(async () => {
-    try {
-      const data = await getAuthStatus();
-      onStatusChangedRef.current(data.connected, data.profile, data.configured);
-      return data;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  const handlePkcePayload = useCallback(
-    async (code: string, state: string) => {
-      if (!code || !state) {
-        setBusy(false);
-        setAuthIssue('Spotify returned an incomplete PKCE authorization response.');
-        return;
-      }
-      if (handledPkceStatesRef.current.has(state)) return;
-      handledPkceStatesRef.current.add(state);
-
-      stopPolling();
-      popupRef.current = null;
-      pkceInFlightRef.current = true;
-      try {
-        const exchange = await exchangeStaticPkceCode(
-          code,
-          state,
-          getPublicSpotifyClientId(),
-        );
-        if (!exchange.ok) {
-          setBusy(false);
-          setAuthIssue(exchange.error || 'Spotify PKCE sign-in failed.');
-          return;
-        }
-        const status = await recheckAuthStatus();
-        setBusy(false);
-        if (status?.connected) {
-          setAuthIssue(null);
-          onShowToastRef.current(
-            `Signed in as ${status.profile?.displayName || 'Spotify Listener'}`,
-          );
-        } else {
-          setAuthIssue(
-            status?.authError || 'Could not load Spotify profile after PKCE exchange.',
-          );
-        }
-      } finally {
-        pkceInFlightRef.current = false;
-      }
-    },
-    [recheckAuthStatus, stopPolling],
-  );
-
-  useEffect(() => {
-    const onMessage = async (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (popupRef.current && event.source !== popupRef.current) return;
-
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        stopPolling();
-        popupRef.current = null;
-        const status = await recheckAuthStatus();
-        setBusy(false);
-        if (status?.connected) {
-          setAuthIssue(null);
-          onShowToastRef.current(
-            `Signed in as ${status.profile?.displayName || 'Spotify Listener'}`,
-          );
-        } else {
-          setAuthIssue(
-            status?.authError ||
-              'Spotify authorized the popup, but your browser did not persist the session cookie inside the preview iframe. Allow third-party cookies for this site or open Nimbus in a full browser tab.',
-          );
-        }
-      } else if (event.data?.type === 'OAUTH_PKCE_CODE') {
-        const code = typeof event.data?.code === 'string' ? event.data.code : '';
-        const state = typeof event.data?.state === 'string' ? event.data.state : '';
-        await handlePkcePayload(code, state);
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        stopPolling();
-        popupRef.current = null;
-        setBusy(false);
-        const errText =
-          typeof event.data?.error === 'string' && event.data.error.trim()
-            ? event.data.error
-            : 'Spotify sign-in was cancelled or denied.';
-        setAuthIssue(errText);
-      }
-    };
-
-    window.addEventListener('message', onMessage);
-
-    let channel: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      channel = new BroadcastChannel('nimbus_pkce_channel');
-      channel.onmessage = (ev: MessageEvent) => {
-        if (ev.data?.type === 'OAUTH_PKCE_CODE') {
-          const code = typeof ev.data?.code === 'string' ? ev.data.code : '';
-          const state = typeof ev.data?.state === 'string' ? ev.data.state : '';
-          void handlePkcePayload(code, state);
-        } else if (ev.data?.type === 'OAUTH_AUTH_ERROR') {
-          stopPolling();
-          popupRef.current = null;
-          setBusy(false);
-          const errText =
-            typeof ev.data?.error === 'string' && ev.data.error.trim()
-              ? ev.data.error
-              : 'Spotify sign-in was cancelled or denied.';
-          setAuthIssue(errText);
-        }
-      };
-    }
-
-    return () => {
-      window.removeEventListener('message', onMessage);
-      channel?.close();
-      stopPolling();
-    };
-  }, [handlePkcePayload, recheckAuthStatus, stopPolling]);
-
-  const handleConnect = async () => {
-    if (!effectiveConfigured) {
-      setSetupInfoOpen(true);
-      return;
-    }
-    setAuthIssue(null);
     setBusy(true);
+    setAuthError(null);
     try {
-      const data = await beginAuthPopupUrl();
-      if (!data.url) {
-        setBusy(false);
-        if (data.error && !isStaticHostingMode()) {
-          setAuthIssue(data.error);
-        } else {
-          setSetupInfoOpen(true);
-        }
-        return;
+      const result = await loginWithSpotifyTokenOrCookie(cleaned);
+      if (result.ok && result.profile) {
+        onStatusChanged(true, result.profile, true);
+        setCredentialInput('');
+        setModalOpen(false);
+        onShowToast(`Signed in as ${result.profile.displayName || 'Spotify Listener'}`);
+      } else {
+        setAuthError(result.error || 'Could not verify Spotify token or cookie.');
       }
-
-      const popup = window.open(
-        data.url,
-        'spotify_oauth_popup',
-        'width=540,height=720,menubar=no,toolbar=no',
-      );
-      popupRef.current = popup;
-
-      if (!popup) {
-        setBusy(false);
-        onShowToast('Allow popups to sign in with Spotify');
-        return;
-      }
-
-      stopPolling();
-      pollRef.current = window.setInterval(async () => {
-        if (pkceInFlightRef.current) return;
-        if (!popupRef.current || popupRef.current.closed) {
-          stopPolling();
-          popupRef.current = null;
-          if (pkceInFlightRef.current) return;
-          const status = await recheckAuthStatus();
-          setBusy(false);
-          if (status?.connected) {
-            setAuthIssue(null);
-            onShowToastRef.current(
-              `Signed in as ${status.profile?.displayName || 'Spotify Listener'}`,
-            );
-          } else if (status?.authError) {
-            setAuthIssue(status.authError);
-          }
-        }
-      }, 500);
     } catch {
+      setAuthError('Unexpected network error while checking your Spotify session.');
+    } finally {
       setBusy(false);
-      onShowToast('Could not start Spotify login');
     }
   };
 
@@ -239,7 +65,7 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
     setBusy(true);
     try {
       await logoutAuth();
-      onStatusChanged(false, null, configured);
+      onStatusChanged(false, null, true);
       onShowToast('Signed out of Spotify');
     } finally {
       setBusy(false);
@@ -288,101 +114,112 @@ export const SpotifyConnectButton: React.FC<SpotifyConnectButtonProps> = ({
     );
   }
 
-  const staticMode = isStaticHostingMode();
-  const redirectUriHint = staticMode
-    ? getStaticRedirectUri()
-    : typeof window !== 'undefined'
-      ? `${window.location.origin}/auth/callback`
-      : '/auth/callback';
-
   return (
     <>
       <CloudButton
         variant="primary"
         size="sm"
         disabled={busy}
-        onClick={() => void handleConnect()}
+        onClick={() => {
+          setAuthError(null);
+          setModalOpen(true);
+        }}
       >
         <LogIn className="w-3.5 h-3.5" />
-        <span>{busy ? 'Connecting...' : 'Spotify Login'}</span>
+        <span>Spotify Login</span>
       </CloudButton>
 
       <CloudModal
-        open={setupInfoOpen}
-        onClose={() => setSetupInfoOpen(false)}
-        title="Optional Spotify Account Login"
-        subtitle="Public Spotify playlists import and play without logging in. Sign in only if you want private playlists or personal feeds."
+        open={modalOpen}
+        onClose={() => {
+          if (!busy) setModalOpen(false);
+        }}
+        title="Spotify Token / Cookie Login"
+        subtitle="Public playlists work without signing in. Paste your Spotify Web Token or sp_dc cookie to unlock your private playlists & liked songs."
         maxWidthClass="max-w-lg"
       >
-        <div className="space-y-4 text-sm text-[#2A4C6E]">
-          <div className="p-4 rounded-3xl bg-[#EDF8FF] border border-white space-y-2">
-            <div className="flex items-center gap-2 font-semibold text-[#0F2942]">
-              <Sparkles className="w-4 h-4 text-[#2C92D5]" />
-              <span>Redirect URI for Spotify Developer Dashboard</span>
-            </div>
-            <p className="text-xs leading-relaxed">
-              In your Spotify Developer App settings, register this exact Redirect URI and add
-              your Spotify email under User Management (required in Development Mode):
-            </p>
-            <code className="block text-xs bg-white px-3 py-2 rounded-2xl border border-[#CBEBFF] text-[#0F2942] break-all select-all">
-              {redirectUriHint}
-            </code>
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 text-sm text-[#2A4C6E]">
+          <div className="space-y-2">
+            <label
+              htmlFor="nimbus-spotify-credential"
+              className="flex items-center gap-2 text-xs font-semibold text-[#0F2942]"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#2C92D5]" />
+              <span>Spotify Access Token (BQ...) or sp_dc Cookie</span>
+            </label>
+            <textarea
+              id="nimbus-spotify-credential"
+              value={credentialInput}
+              onChange={(e) => setCredentialInput(e.target.value)}
+              rows={3}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="Paste Bearer BQ... token, JSON snippet, or sp_dc=... cookie"
+              className="w-full rounded-3xl bg-white/95 border border-[#CBEBFF] focus:border-[#3EA2E3] focus:outline-none px-4 py-3 text-xs font-mono text-[#0F2942] placeholder:text-[#789AB8] shadow-inner resize-none"
+            />
           </div>
 
-          {staticMode ? (
-            <p className="text-xs leading-relaxed">
-              For GitHub Pages static hosting, Nimbus uses secret-free PKCE OAuth. Save{' '}
-              <span className="font-semibold text-[#0F2942]">VITE_SPOTIFY_CLIENT_ID</span> under
-              GitHub Repository Settings &rarr; Secrets and variables &rarr; Actions &rarr; Variables,
-              then <span className="font-semibold text-[#0F2942]">re-run the Deploy workflow</span>{' '}
-              so Vite bundles it into your site.
-            </p>
-          ) : (
-            <p className="text-xs leading-relaxed">
-              Then set <span className="font-semibold text-[#0F2942]">SPOTIFY_CLIENT_ID</span> and{' '}
-              <span className="font-semibold text-[#0F2942]">SPOTIFY_CLIENT_SECRET</span> in your
-              project Secrets panel and refresh.
-            </p>
+          {authError && (
+            <div className="p-3.5 rounded-3xl bg-[#FFF6F6] border border-[#F7D4D4] flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-[#C24141] shrink-0 mt-0.5" />
+              <p className="text-xs leading-relaxed text-[#5C2323]">{authError}</p>
+            </div>
           )}
 
-          <div className="flex justify-end">
-            <CloudButton variant="primary" size="sm" onClick={() => setSetupInfoOpen(false)}>
-              Got it
-            </CloudButton>
-          </div>
-        </div>
-      </CloudModal>
-
-      <CloudModal
-        open={Boolean(authIssue)}
-        onClose={() => setAuthIssue(null)}
-        title="Spotify Login Notice"
-        subtitle="We spotted why the Spotify login popup didn't finish signing you in:"
-        maxWidthClass="max-w-lg"
-      >
-        <div className="space-y-4 text-sm text-[#2A4C6E]">
-          <div className="p-4 rounded-3xl bg-[#FFF6F6] border border-white flex items-start gap-3">
-            <AlertCircle className="w-5 h-5 text-[#C24141] shrink-0 mt-0.5" />
-            <p className="text-xs leading-relaxed text-[#5C2323]">{authIssue}</p>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {typeof window !== 'undefined' && (
+          <div className="p-4 rounded-3xl bg-[#EDF8FF] border border-white space-y-2 text-xs leading-relaxed text-[#2A4C6E]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F2942]">
+                <Cookie className="w-3.5 h-3.5 text-[#2C92D5]" />
+                <span>How to copy your Spotify session token</span>
+              </span>
               <a
-                href={window.location.href}
+                href="https://open.spotify.com"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-[#E8F6FF] hover:bg-[#D5EEFF] text-[#17669B] transition-colors"
+                className="inline-flex items-center gap-1 text-[#17669B] font-semibold hover:underline whitespace-nowrap"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Open in Full Tab</span>
+                <span>Open Spotify</span>
+                <ExternalLink className="w-3 h-3" />
               </a>
-            )}
-            <CloudButton variant="primary" size="sm" onClick={() => setAuthIssue(null)}>
-              Close
+            </div>
+            <ol className="list-decimal list-inside space-y-1 text-[#3A5F82]">
+              <li>
+                Sign in at <span className="font-semibold text-[#0F2942]">open.spotify.com</span>{' '}
+                and press <span className="font-semibold text-[#0F2942]">F12</span> (DevTools &rarr; Network).
+              </li>
+              <li>
+                Filter by <code className="bg-white px-1.5 py-0.5 rounded text-[#0F2942]">v1/me</code> or{' '}
+                <code className="bg-white px-1.5 py-0.5 rounded text-[#0F2942]">api/token</code>{' '}
+                (or refresh once).
+              </li>
+              <li>
+                Copy your <code className="bg-white px-1.5 py-0.5 rounded text-[#0F2942]">Authorization: Bearer BQ...</code>{' '}
+                token (verified directly from your browser so it never hits server rate limits) and paste it above.
+              </li>
+            </ol>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <CloudButton
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => setModalOpen(false)}
+            >
+              Cancel
+            </CloudButton>
+            <CloudButton
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={busy || !credentialInput.trim()}
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>{busy ? 'Verifying...' : 'Sign In'}</span>
             </CloudButton>
           </div>
-        </div>
+        </form>
       </CloudModal>
     </>
   );

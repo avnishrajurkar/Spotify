@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Check,
   Clock3,
+  Copy,
   Heart,
   Mic2,
   Music,
@@ -55,7 +57,13 @@ interface MusicFlipCardModalProps {
   onShareTrack: (track: SpotifyTrack) => void;
 }
 
-const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5];
+const SPEED_OPTIONS = [
+  { rate: 0.85, label: '0.85x', title: 'Slowed reverb pace' },
+  { rate: 0.92, label: '0.92x', title: 'Dreamy drift' },
+  { rate: 1, label: '1x', title: 'Original tempo' },
+  { rate: 1.15, label: '1.15x', title: 'Upbeat sky' },
+  { rate: 1.25, label: '1.25x', title: 'Sped up' },
+];
 const SLEEP_OPTIONS: Array<{ id: SleepTimerMode; label: string }> = [
   { id: 'off', label: 'Off' },
   { id: '15', label: '15m' },
@@ -116,15 +124,20 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
   onSelectArtist,
   onShareTrack,
 }) => {
+  const prefersReduced = useReducedMotion();
   const [flipped, setFlipped] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copiedLyrics, setCopiedLyrics] = useState(false);
   const [showSleepMenu, setShowSleepMenu] = useState(false);
+  const [tilt, setTilt] = useState({ rx: 0, ry: 0, glareX: 50, glareY: 50 });
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!open) {
       setFlipped(false);
       setShowSleepMenu(false);
+      setCopiedLyrics(false);
+      setTilt({ rx: 0, ry: 0, glareX: 50, glareY: 50 });
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -161,12 +174,36 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
     }
   }, [flipped, activeLineIndex]);
 
-  if (!track) return null;
+  const copyableLyricsText = useMemo(() => {
+    if (syncedLines.length > 0) {
+      return syncedLines.map((l) => l.text).join('\n');
+    }
+    return lyrics?.plainLyrics?.trim() || '';
+  }, [syncedLines, lyrics?.plainLyrics]);
+
+  if (!track || typeof document === 'undefined') return null;
 
   const safeDuration = Math.max(1000, durationMs || track.durationMs || 180000);
   const progressPct = Math.min(100, Math.max(0, (progressMs / safeDuration) * 100));
 
-  return (
+  const handleCoverMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (flipped || prefersReduced) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
+    setTilt({
+      rx: (0.5 - ny) * 14,
+      ry: (nx - 0.5) * 14,
+      glareX: nx * 100,
+      glareY: ny * 100,
+    });
+  };
+
+  const resetCoverTilt = () => {
+    setTilt({ rx: 0, ry: 0, glareX: 50, glareY: 50 });
+  };
+
+  const modalContent = (
     <AnimatePresence>
       {open && (
         <motion.div
@@ -178,7 +215,7 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.2 }}
           onClick={onClose}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-[#5BB4E6]/40 backdrop-blur-md"
+          className="fixed inset-0 z-[110] flex items-center justify-center p-4 sm:p-6 bg-[#5BB4E6]/40 backdrop-blur-md"
         >
           <motion.div
             initial={{ opacity: 0, y: 40, scale: 0.92 }}
@@ -199,7 +236,7 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <CloudButton
                   shape="orb"
                   size="sm"
@@ -223,10 +260,36 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
               </div>
             </div>
 
-            {/* TOP: 3D FLIP PICTURE <-> LYRICS CARD */}
-            <div className="perspective-1200 w-full aspect-square max-h-[340px] mx-auto mb-5">
+            {/* TOP: 3D FLIP PICTURE <-> LYRICS CARD WITH AURORA HALO & POINTER TILT */}
+            <div
+              className="relative perspective-1200 w-full aspect-square max-h-[340px] mx-auto mb-5"
+              onMouseMove={handleCoverMove}
+              onMouseLeave={resetCoverTilt}
+            >
+              {/* Animated aurora halo behind cover */}
               <motion.div
-                animate={{ rotateY: flipped ? 180 : 0 }}
+                aria-hidden="true"
+                animate={
+                  isPlaying && !prefersReduced
+                    ? {
+                        scale: [0.96, 1.06, 0.96],
+                        opacity: [0.45, 0.78, 0.45],
+                      }
+                    : { scale: 0.95, opacity: 0.25 }
+                }
+                transition={
+                  isPlaying && !prefersReduced
+                    ? { repeat: Infinity, duration: 2.8, ease: 'easeInOut' }
+                    : { duration: 0.3 }
+                }
+                className="pointer-events-none absolute -inset-3 rounded-[44px] bg-gradient-to-tr from-[#7CCCF2]/60 via-[#B8E8FF]/55 to-[#3EA2E3]/50 blur-xl"
+              />
+
+              <motion.div
+                animate={{
+                  rotateY: flipped ? 180 : tilt.ry,
+                  rotateX: flipped ? 0 : tilt.rx,
+                }}
                 transition={{
                   type: 'spring',
                   stiffness: 240,
@@ -234,7 +297,10 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
                   mass: 0.9,
                 }}
                 className="relative w-full h-full preserve-3d cursor-pointer"
-                onClick={() => setFlipped((f) => !f)}
+                onClick={() => {
+                  resetCoverTilt();
+                  setFlipped((f) => !f);
+                }}
               >
                 {/* FRONT FACE: MUSIC PICTURE */}
                 <div className="absolute inset-0 backface-hidden rounded-[36px] overflow-hidden border-2 border-white shadow-[0_18px_40px_-14px_rgba(35,126,192,0.42)] bg-gradient-to-br from-[#DAF2FF] to-[#B6E5FF] group">
@@ -243,9 +309,13 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
                       src={track.albumArt}
                       alt={track.album}
                       referrerPolicy="no-referrer"
-                      animate={isPlaying ? { scale: [1, 1.03, 1] } : { scale: 1 }}
+                      animate={
+                        isPlaying && !prefersReduced
+                          ? { scale: [1, 1.03, 1] }
+                          : { scale: 1 }
+                      }
                       transition={
-                        isPlaying
+                        isPlaying && !prefersReduced
                           ? { repeat: Infinity, duration: 5, ease: 'easeInOut' }
                           : { duration: 0.3 }
                       }
@@ -256,6 +326,15 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
                       <Music className="w-20 h-20" />
                     </div>
                   )}
+
+                  {/* Specular sky glare following cursor */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-300"
+                    style={{
+                      background: `radial-gradient(circle at ${tilt.glareX}% ${tilt.glareY}%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0) 60%)`,
+                    }}
+                  />
 
                   {/* Subtle floating flip cue */}
                   <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-white/88 backdrop-blur-md border border-white text-[11px] font-semibold text-[#114A76] shadow-sm flex items-center gap-1.5 whitespace-nowrap">
@@ -276,10 +355,34 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
                         {syncedLines.length > 0 ? 'Synced Lyrics' : 'Lyrics'}
                       </span>
                     </div>
-                    <span className="text-[11px] font-medium text-[#527494] flex items-center gap-1">
-                      <RotateCw className="w-3 h-3" />
-                      Tap to flip cover
-                    </span>
+                    <div className="flex items-center gap-2">
+                      {copyableLyricsText && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void navigator.clipboard
+                              ?.writeText(copyableLyricsText)
+                              .catch(() => {});
+                            setCopiedLyrics(true);
+                            window.setTimeout(() => setCopiedLyrics(false), 1800);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/90 hover:bg-white border border-[#CFEAFF] text-[11px] font-semibold text-[#17669B] cursor-pointer transition-colors"
+                          title="Copy lyrics to clipboard"
+                        >
+                          {copiedLyrics ? (
+                            <Check className="w-3 h-3 text-[#2C92D5]" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>{copiedLyrics ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      )}
+                      <span className="text-[11px] font-medium text-[#527494] flex items-center gap-1">
+                        <RotateCw className="w-3 h-3" />
+                        Tap to flip
+                      </span>
+                    </div>
                   </div>
 
                   <div
@@ -358,11 +461,19 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
                 aria-label={isLiked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}
                 onClick={() => onToggleLike(track)}
               >
-                <Heart
-                  className={`w-4 h-4 ${
-                    isLiked ? 'fill-[#2C92D5] text-[#2C92D5]' : 'text-[#4E6F8E]'
-                  }`}
-                />
+                <motion.span
+                  key={isLiked ? 'liked' : 'unliked'}
+                  initial={{ scale: 0.72 }}
+                  animate={{ scale: 1 }}
+                  transition={CLOUD_SPRING}
+                  className="inline-flex"
+                >
+                  <Heart
+                    className={`w-4 h-4 ${
+                      isLiked ? 'fill-[#2C92D5] text-[#2C92D5]' : 'text-[#4E6F8E]'
+                    }`}
+                  />
+                </motion.span>
               </CloudButton>
             </div>
 
@@ -452,21 +563,22 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
               </CloudButton>
             </div>
 
-            {/* Extra Spotify Controls: Playback Speed, Sleep Timer, Share */}
+            {/* Extra Spotify Controls: Vibe Tempo, Sleep Timer, Share */}
             <div className="relative pt-3 border-t border-[#E3F3FF] flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1 bg-[#EBF7FF] p-1 rounded-full">
-                {SPEED_OPTIONS.map((rate) => (
+              <div className="flex items-center gap-0.5 bg-[#EBF7FF] p-1 rounded-full">
+                {SPEED_OPTIONS.map((opt) => (
                   <button
-                    key={rate}
+                    key={opt.rate}
                     type="button"
-                    onClick={() => onChangePlaybackRate(rate)}
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
-                      playbackRate === rate
+                    title={opt.title}
+                    onClick={() => onChangePlaybackRate(opt.rate)}
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                      playbackRate === opt.rate
                         ? 'bg-[#2C92D5] text-white'
                         : 'text-[#365B7D] hover:text-[#0F2942]'
                     }`}
                   >
-                    {rate}x
+                    {opt.label}
                   </button>
                 ))}
               </div>
@@ -536,4 +648,6 @@ export const MusicFlipCardModal: React.FC<MusicFlipCardModalProps> = ({
       )}
     </AnimatePresence>
   );
+
+  return createPortal(modalContent, document.body);
 };

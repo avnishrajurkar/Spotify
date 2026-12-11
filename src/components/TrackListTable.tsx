@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Clock,
@@ -10,6 +11,7 @@ import {
   Pause,
   Play,
   Plus,
+  Trash2,
 } from 'lucide-react';
 import type { CustomPlaylist, SpotifyTrack } from '../types/nimbus';
 import {
@@ -34,6 +36,8 @@ interface TrackListTableProps {
   onAddToPlaylist: (playlistId: string, track: SpotifyTrack) => void;
   onCreatePlaylistWithTrack?: (name: string, track: SpotifyTrack) => void;
   onSelectArtist?: (artistName: string, artistId?: string) => void;
+  onRemoveTrack?: (track: SpotifyTrack, index: number) => void;
+  removeTrackLabel?: string;
 }
 
 export function formatDuration(ms: number): string {
@@ -59,9 +63,34 @@ export const TrackListTable: React.FC<TrackListTableProps> = ({
   onAddToPlaylist,
   onCreatePlaylistWithTrack,
   onSelectArtist,
+  onRemoveTrack,
+  removeTrackLabel = 'Remove from playlist',
 }) => {
-  const [menuTrackKey, setMenuTrackKey] = useState<string | null>(null);
+  const [menuState, setMenuState] = useState<{
+    rowKey: string;
+    track: SpotifyTrack;
+    top: number;
+    left: number;
+  } | null>(null);
   const [newPlName, setNewPlName] = useState('');
+
+  useEffect(() => {
+    if (!menuState) return;
+    const onClose = () => setMenuState(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuState(null);
+    };
+    window.addEventListener('click', onClose);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onClose, true);
+    window.addEventListener('resize', onClose);
+    return () => {
+      window.removeEventListener('click', onClose);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onClose, true);
+      window.removeEventListener('resize', onClose);
+    };
+  }, [menuState]);
 
   if (tracks.length === 0) {
     return (
@@ -87,7 +116,7 @@ export const TrackListTable: React.FC<TrackListTableProps> = ({
           const isCurrent = currentTrackId === track.id;
           const liked = likedIds.has(track.id);
           const rowKey = `${track.id}_${idx}`;
-          const menuOpen = menuTrackKey === rowKey;
+          const menuOpen = menuState?.rowKey === rowKey;
 
           return (
             <motion.div
@@ -237,7 +266,21 @@ export const TrackListTable: React.FC<TrackListTableProps> = ({
                   aria-label="Add to playlist"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setMenuTrackKey(menuOpen ? null : rowKey);
+                    if (menuOpen) {
+                      setMenuState(null);
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const menuWidth = 224;
+                    const left = Math.max(
+                      12,
+                      Math.min(window.innerWidth - menuWidth - 12, rect.right - menuWidth),
+                    );
+                    const prefersUpward = rect.bottom + 240 > window.innerHeight;
+                    const top = prefersUpward
+                      ? Math.max(12, rect.top - 210)
+                      : rect.bottom + 8;
+                    setMenuState({ rowKey, track, top, left });
                   }}
                   className="hidden sm:flex p-1.5 rounded-full hover:bg-[#D9F1FF] text-[#527494] opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                 >
@@ -246,8 +289,8 @@ export const TrackListTable: React.FC<TrackListTableProps> = ({
 
                 <motion.button
                   type="button"
-                  whileHover={{ scale: 1.14 }}
-                  whileTap={{ scale: 0.85 }}
+                  whileHover={{ scale: 1.18 }}
+                  whileTap={{ scale: 0.8 }}
                   aria-label="Toggle favorite"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -255,78 +298,107 @@ export const TrackListTable: React.FC<TrackListTableProps> = ({
                   }}
                   className="p-1.5 rounded-full hover:bg-[#D9F1FF] cursor-pointer transition-colors"
                 >
-                  <Heart
-                    className={`w-3.5 h-3.5 ${
-                      liked
-                        ? 'fill-[#2C92D5] text-[#2C92D5]'
-                        : 'text-[#6686A4] opacity-75 group-hover:opacity-100'
-                    }`}
-                  />
+                  <motion.div
+                    key={liked ? 'liked' : 'unliked'}
+                    initial={liked ? { scale: 0.65 } : false}
+                    animate={{ scale: 1 }}
+                    transition={CLOUD_SPRING}
+                  >
+                    <Heart
+                      className={`w-3.5 h-3.5 ${
+                        liked
+                          ? 'fill-[#2C92D5] text-[#2C92D5]'
+                          : 'text-[#6686A4] opacity-75 group-hover:opacity-100'
+                      }`}
+                    />
+                  </motion.div>
                 </motion.button>
+
+                {onRemoveTrack && (
+                  <motion.button
+                    type="button"
+                    whileHover={{ scale: 1.12 }}
+                    whileTap={{ scale: 0.9 }}
+                    title={removeTrackLabel}
+                    aria-label={removeTrackLabel}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveTrack(track, idx);
+                    }}
+                    className="hidden sm:flex p-1.5 rounded-full hover:bg-[#FFE8EC] text-[#7A95B0] hover:text-[#B53D56] opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </motion.button>
+                )}
 
                 <span className="text-xs font-mono-tabular text-[#527494] w-10 text-right">
                   {formatDuration(track.durationMs)}
                 </span>
               </div>
-
-              <AnimatePresence>
-                {menuOpen && (
-                  <motion.div
-                    initial={{ opacity: 0, scale: 0.92, y: -4 }}
-                    animate={{ opacity: 1, scale: 1, y: 0 }}
-                    exit={{ opacity: 0, scale: 0.92, y: -4 }}
-                    transition={CLOUD_SPRING}
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute right-8 top-11 z-30 w-56 cloud-surface-solid rounded-2xl p-2.5 shadow-lg border border-white space-y-1.5"
-                  >
-                    <div className="text-[11px] font-semibold text-[#527494] px-2 py-0.5">
-                      Save to playlist
-                    </div>
-                    {customPlaylists.map((cpl) => (
-                      <button
-                        key={cpl.id}
-                        type="button"
-                        onClick={() => {
-                          onAddToPlaylist(cpl.id, track);
-                          setMenuTrackKey(null);
-                        }}
-                        className="w-full text-left text-xs px-2.5 py-1.5 rounded-xl hover:bg-[#E4F5FF] text-[#0F2942] truncate cursor-pointer"
-                      >
-                        {cpl.name}
-                      </button>
-                    ))}
-                    {onCreatePlaylistWithTrack && (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          if (!newPlName.trim()) return;
-                          onCreatePlaylistWithTrack(newPlName.trim(), track);
-                          setNewPlName('');
-                          setMenuTrackKey(null);
-                        }}
-                        className="pt-1 border-t border-[#E4F2FC] flex items-center gap-1.5"
-                      >
-                        <input
-                          value={newPlName}
-                          onChange={(e) => setNewPlName(e.target.value)}
-                          placeholder="New playlist..."
-                          className="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-xl bg-[#F2FAFF] text-[#0F2942] focus:outline-none"
-                        />
-                        <button
-                          type="submit"
-                          className="text-xs font-semibold px-2.5 py-1.5 rounded-xl bg-[#2C92D5] text-white cursor-pointer"
-                        >
-                          Add
-                        </button>
-                      </form>
-                    )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
             </motion.div>
           );
         })}
       </div>
+
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {menuState && (
+              <motion.div
+                initial={{ opacity: 0, scale: 0.92, y: -4 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.92, y: -4 }}
+                transition={CLOUD_SPRING}
+                style={{ top: menuState.top, left: menuState.left }}
+                onClick={(e) => e.stopPropagation()}
+                className="fixed z-[120] w-56 cloud-surface-solid rounded-2xl p-2.5 shadow-xl border border-white space-y-1.5"
+              >
+                <div className="text-[11px] font-semibold text-[#527494] px-2 py-0.5">
+                  Save to playlist
+                </div>
+                {customPlaylists.map((cpl) => (
+                  <button
+                    key={cpl.id}
+                    type="button"
+                    onClick={() => {
+                      onAddToPlaylist(cpl.id, menuState.track);
+                      setMenuState(null);
+                    }}
+                    className="w-full text-left text-xs px-2.5 py-1.5 rounded-xl hover:bg-[#E4F5FF] text-[#0F2942] truncate cursor-pointer"
+                  >
+                    {cpl.name}
+                  </button>
+                ))}
+                {onCreatePlaylistWithTrack && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!newPlName.trim()) return;
+                      onCreatePlaylistWithTrack(newPlName.trim(), menuState.track);
+                      setNewPlName('');
+                      setMenuState(null);
+                    }}
+                    className="pt-1 border-t border-[#E4F2FC] flex items-center gap-1.5"
+                  >
+                    <input
+                      value={newPlName}
+                      onChange={(e) => setNewPlName(e.target.value)}
+                      placeholder="New playlist..."
+                      className="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-xl bg-[#F2FAFF] text-[#0F2942] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="text-xs font-semibold px-2.5 py-1.5 rounded-xl bg-[#2C92D5] text-white cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </form>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </CloudCard>
   );
 };

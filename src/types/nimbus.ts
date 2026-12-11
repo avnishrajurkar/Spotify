@@ -17,6 +17,7 @@ export interface AdBlockEvent {
 
 export interface AmbientConfig {
   sceneId: string;
+  timeAroma?: 'auto' | 'morning' | 'afternoon' | 'evening' | 'night';
   scrimOpacity: number;
   backdropBlur: number;
   kenBurnsMotion: boolean;
@@ -50,6 +51,7 @@ export interface SpotifyTrack {
   streamUrl?: string | null;
   youtubeVideoId?: string;
   sourceTag?: string;
+  metadataSource?: string;
   isLocalFallback?: boolean;
 }
 
@@ -80,6 +82,7 @@ export interface SpotifyCategory {
 
 export interface SpotifyUserFeed {
   userPlaylists: SpotifyPlaylist[];
+  savedAlbums?: SpotifyPlaylist[];
   likedTracks: SpotifyTrack[];
   recentTracks: SpotifyTrack[];
   topTracks: SpotifyTrack[];

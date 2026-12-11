@@ -1,6 +1,18 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
-import { Cloud, ListPlus, Play, Search, Shuffle, Trash2 } from 'lucide-react';
+import {
+  Check,
+  Cloud,
+  Edit3,
+  ListPlus,
+  Pin,
+  Play,
+  Search,
+  Share2,
+  Shuffle,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { CustomPlaylist, SpotifyTrack } from '../types/nimbus';
 import {
   CLOUD_SPRING,
@@ -18,13 +30,18 @@ interface PlaylistDetailPageProps {
   imageUrl?: string;
   tracks: SpotifyTrack[];
   loading?: boolean;
-  source: 'featured' | 'imported' | 'custom' | 'starter' | 'spotify';
+  source: 'featured' | 'imported' | 'custom' | 'starter' | 'spotify' | 'external';
+  isPinned?: boolean;
+  shareUrl?: string;
   currentTrackId?: string | null;
   isPlaying: boolean;
   likedIds: Set<string>;
   customPlaylists: CustomPlaylist[];
   onPlayAll: (tracks: SpotifyTrack[], shuffled: boolean) => void;
   onAddAllToQueue: (tracks: SpotifyTrack[]) => void;
+  onTogglePin?: () => void;
+  onRenamePlaylist?: (newName: string) => void;
+  onRemoveTrackFromPlaylist?: (track: SpotifyTrack) => void;
   onRemovePlaylist?: () => void;
   onPlayTrack: (track: SpotifyTrack, queue: SpotifyTrack[]) => void;
   onTogglePlay: () => void;
@@ -48,6 +65,7 @@ function formatTotalDuration(tracks: SpotifyTrack[]): string {
 }
 
 export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
+  id,
   title,
   subtitle,
   owner,
@@ -55,12 +73,17 @@ export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
   tracks,
   loading = false,
   source,
+  isPinned = false,
+  shareUrl,
   currentTrackId,
   isPlaying,
   likedIds,
   customPlaylists,
   onPlayAll,
   onAddAllToQueue,
+  onTogglePin,
+  onRenamePlaylist,
+  onRemoveTrackFromPlaylist,
   onRemovePlaylist,
   onPlayTrack,
   onTogglePlay,
@@ -73,6 +96,14 @@ export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
   onSelectArtist,
 }) => {
   const [filterText, setFilterText] = useState('');
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(title);
+  const [copiedShare, setCopiedShare] = useState(false);
+
+  useEffect(() => {
+    setEditingTitle(false);
+    setDraftTitle(title);
+  }, [id, title]);
 
   const filteredTracks = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -84,6 +115,38 @@ export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
         t.album.toLowerCase().includes(q),
     );
   }, [tracks, filterText]);
+
+  const collageArt = useMemo(() => {
+    if (imageUrl) return [];
+    const uniqueArts: string[] = [];
+    for (const t of tracks) {
+      if (t.albumArt && !uniqueArts.includes(t.albumArt)) {
+        uniqueArts.push(t.albumArt);
+        if (uniqueArts.length === 4) break;
+      }
+    }
+    return uniqueArts;
+  }, [imageUrl, tracks]);
+
+  const handleCopyShare = () => {
+    const fallbackUrl =
+      shareUrl ||
+      (source === 'spotify'
+        ? `https://open.spotify.com/playlist/${id}`
+        : `${title} · ${tracks.length} songs on Nimbus`);
+    void navigator.clipboard?.writeText(fallbackUrl).catch(() => {});
+    setCopiedShare(true);
+    window.setTimeout(() => setCopiedShare(false), 1800);
+  };
+
+  const commitRename = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = draftTitle.trim();
+    if (cleaned && onRenamePlaylist) {
+      onRenamePlaylist(cleaned);
+    }
+    setEditingTitle(false);
+  };
 
   return (
     <div className="space-y-6">
@@ -103,6 +166,25 @@ export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
                 referrerPolicy="no-referrer"
                 className="w-40 h-40 sm:w-44 sm:h-44 object-cover rounded-3xl border border-white shadow-lg"
               />
+            ) : collageArt.length >= 4 ? (
+              <div className="w-40 h-40 sm:w-44 sm:h-44 rounded-3xl overflow-hidden grid grid-cols-2 grid-rows-2 border border-white shadow-lg bg-[#D4F0FF]">
+                {collageArt.map((art, i) => (
+                  <img
+                    key={`${art}_${i}`}
+                    src={art}
+                    alt={title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ))}
+              </div>
+            ) : collageArt.length > 0 ? (
+              <img
+                src={collageArt[0]}
+                alt={title}
+                referrerPolicy="no-referrer"
+                className="w-40 h-40 sm:w-44 sm:h-44 object-cover rounded-3xl border border-white shadow-lg"
+              />
             ) : (
               <div className="w-40 h-40 sm:w-44 sm:h-44 rounded-3xl bg-gradient-to-br from-[#D4F0FF] to-[#87CEEB]/70 text-[#17669B] flex items-center justify-center border border-white shadow-lg">
                 <Cloud className="w-16 h-16" />
@@ -114,9 +196,57 @@ export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
             <div className="text-xs font-semibold text-[#2C92D5] mb-1">
               {subtitle}
             </div>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#0F2942] leading-tight">
-              {title}
-            </h1>
+
+            {editingTitle && source === 'custom' && onRenamePlaylist ? (
+              <form
+                onSubmit={commitRename}
+                className="flex items-center justify-center sm:justify-start gap-2 my-1"
+              >
+                <CloudInput
+                  value={draftTitle}
+                  onChange={(e) => setDraftTitle(e.target.value)}
+                  placeholder="Playlist name..."
+                  containerClassName="max-w-xs"
+                />
+                <CloudButton type="submit" size="sm" variant="primary">
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Save</span>
+                </CloudButton>
+                <CloudButton
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setDraftTitle(title);
+                    setEditingTitle(false);
+                  }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </CloudButton>
+              </form>
+            ) : (
+              <div className="flex items-center justify-center sm:justify-start gap-2">
+                <h1 className="font-display text-3xl sm:text-4xl font-bold text-[#0F2942] leading-tight">
+                  {title}
+                </h1>
+                {source === 'custom' && onRenamePlaylist && (
+                  <CloudButton
+                    shape="orb"
+                    size="sm"
+                    variant="ghost"
+                    aria-label="Rename playlist"
+                    title="Rename playlist"
+                    onClick={() => {
+                      setDraftTitle(title);
+                      setEditingTitle(true);
+                    }}
+                  >
+                    <Edit3 className="w-4 h-4 text-[#4E6F8E]" />
+                  </CloudButton>
+                )}
+              </div>
+            )}
+
             <div className="text-xs sm:text-sm text-[#4E6F8E] mt-2">
               <span>{owner}</span>
               <span className="mx-1.5" aria-hidden="true">
@@ -158,6 +288,28 @@ export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
               >
                 <ListPlus className="w-4 h-4 text-[#2484C4]" />
                 <span>Queue All</span>
+              </CloudButton>
+
+              {onTogglePin && (
+                <CloudButton
+                  size="md"
+                  variant={isPinned ? 'primary' : 'soft'}
+                  onClick={onTogglePin}
+                >
+                  <Pin
+                    className={`w-4 h-4 ${isPinned ? 'fill-current' : 'text-[#2484C4]'}`}
+                  />
+                  <span>{isPinned ? 'Pinned' : 'Pin'}</span>
+                </CloudButton>
+              )}
+
+              <CloudButton size="md" variant="soft" onClick={handleCopyShare}>
+                {copiedShare ? (
+                  <Check className="w-4 h-4 text-[#2484C4]" />
+                ) : (
+                  <Share2 className="w-4 h-4 text-[#2484C4]" />
+                )}
+                <span>{copiedShare ? 'Copied' : 'Share'}</span>
               </CloudButton>
 
               {(source === 'imported' || source === 'custom') && onRemovePlaylist && (
@@ -205,6 +357,12 @@ export const PlaylistDetailPage: React.FC<PlaylistDetailPageProps> = ({
         onAddToPlaylist={onAddToPlaylist}
         onCreatePlaylistWithTrack={onCreatePlaylistWithTrack}
         onSelectArtist={onSelectArtist}
+        onRemoveTrack={
+          source === 'custom' && onRemoveTrackFromPlaylist
+            ? (track) => onRemoveTrackFromPlaylist(track)
+            : undefined
+        }
+        removeTrackLabel="Remove from custom playlist"
       />
     </div>
   );

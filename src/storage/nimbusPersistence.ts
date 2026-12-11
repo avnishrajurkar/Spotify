@@ -14,11 +14,13 @@ export const LISTENING_HISTORY_STORAGE_KEY = 'cozyspin_listening_history_v1';
 export const SAVED_LINK_PLAYLISTS_STORAGE_KEY = 'cozyspin_saved_link_playlists_v1';
 export const LIKED_TRACKS_STORAGE_KEY = 'cozyspin_liked_tracks_v1';
 export const CUSTOM_PLAYLISTS_STORAGE_KEY = 'cozyspin_custom_playlists_v1';
+export const PINNED_PLAYLISTS_STORAGE_KEY = 'cozyspin_pinned_playlists_v1';
 
 const HISTORY_CAP = 200;
 const SAVED_LINKS_CAP = 20;
 const LIKED_TRACKS_CAP = 100;
 const CUSTOM_PLAYLISTS_CAP = 30;
+const PINNED_PLAYLISTS_CAP = 40;
 
 const MEDIA_DB_NAME = 'cozyspin_media_db';
 const MEDIA_STORE_NAME = 'backgrounds';
@@ -26,6 +28,7 @@ const ACTIVE_BG_KEY = 'active_custom_bg';
 
 export const DEFAULT_AMBIENT_CONFIG: AmbientConfig = {
   sceneId: 'cloud-daylight',
+  timeAroma: 'auto',
   scrimOpacity: 0.24,
   backdropBlur: 1,
   kenBurnsMotion: true,
@@ -149,6 +152,17 @@ export function saveCustomPlaylists(playlists: CustomPlaylist[]): CustomPlaylist
   const capped = playlists.slice(0, CUSTOM_PLAYLISTS_CAP);
   safeWriteJson(CUSTOM_PLAYLISTS_STORAGE_KEY, capped);
   return capped;
+}
+
+export function loadPinnedPlaylistIds(): string[] {
+  const list = safeReadJson<string[]>(PINNED_PLAYLISTS_STORAGE_KEY, []);
+  return Array.isArray(list) ? list.slice(0, PINNED_PLAYLISTS_CAP) : [];
+}
+
+export function savePinnedPlaylistIds(ids: string[]): string[] {
+  const unique = Array.from(new Set(ids)).slice(0, PINNED_PLAYLISTS_CAP);
+  safeWriteJson(PINNED_PLAYLISTS_STORAGE_KEY, unique);
+  return unique;
 }
 
 export interface StoredCustomBackground {

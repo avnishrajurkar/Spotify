@@ -120,7 +120,9 @@ async function sha256Base64Url(plain: string): Promise<string> {
 
 function loadPkceSession(): PkceSession | null {
   try {
-    const raw = window.sessionStorage.getItem(PKCE_SESSION_KEY);
+    const raw =
+      window.sessionStorage.getItem(PKCE_SESSION_KEY) ||
+      window.localStorage.getItem(PKCE_SESSION_KEY);
     if (!raw) return null;
     return JSON.parse(raw) as PkceSession;
   } catch {
@@ -132,8 +134,11 @@ function savePkceSession(session: PkceSession | null): void {
   try {
     if (!session) {
       window.sessionStorage.removeItem(PKCE_SESSION_KEY);
+      window.localStorage.removeItem(PKCE_SESSION_KEY);
     } else {
-      window.sessionStorage.setItem(PKCE_SESSION_KEY, JSON.stringify(session));
+      const encoded = JSON.stringify(session);
+      window.sessionStorage.setItem(PKCE_SESSION_KEY, encoded);
+      window.localStorage.setItem(PKCE_SESSION_KEY, encoded);
     }
   } catch {
     // Ignore storage quota errors
@@ -271,7 +276,7 @@ async function getValidPkceToken(): Promise<string | null> {
 async function spotifyWebApiGet<T>(
   token: string,
   endpoint: string,
-): Promise<{ status: number; data: T | null; errorText?: string }> {
+): Promise<{ status: number; data: T | null; errorText?: string; retryAfter?: string | null }> {
   try {
     const url = endpoint.startsWith('https://api.spotify.com/')
       ? endpoint
@@ -281,7 +286,12 @@ async function spotifyWebApiGet<T>(
     });
     if (!resp.ok) {
       const errorText = await resp.text().catch(() => '');
-      return { status: resp.status, data: null, errorText };
+      return {
+        status: resp.status,
+        data: null,
+        errorText,
+        retryAfter: resp.headers.get('retry-after'),
+      };
     }
     return { status: resp.status, data: (await resp.json()) as T };
   } catch {
@@ -306,7 +316,8 @@ function normalizeSpotifyTrack(
     albumArt: t.album?.images?.[0]?.url || fallbackAlbumArt,
     durationMs: t.duration_ms ?? 180000,
     previewUrl: t.preview_url ?? null,
-    sourceTag: 'Spotify',
+    sourceTag: 'Spotify (Metadata)',
+    metadataSource: 'Spotify',
   };
 }
 
@@ -318,7 +329,205 @@ export interface AuthStatusResult {
   profile: AccountProfile | null;
 }
 
+function parseClientSpotifyCredential(rawInput: string): {
+  kind: 'token' | 'cookie' | 'unknown';
+  value: string;
+} {
+  const trimmed = rawInput.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!trimmed) return { kind: 'unknown', value: '' };
+
+  if (
+    trimmed.startsWith('{') ||
+    trimmed.includes('"accessToken"') ||
+    trimmed.includes('"access_token"')
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        accessToken?: string;
+        access_token?: string;
+      };
+      const tok = (parsed.accessToken || parsed.access_token || '').trim();
+      if (tok) return { kind: 'token', value: tok };
+    } catch {
+      const jsonMatch = /"(?:accessToken|access_token)"\s*:\s*"([^"]+)"/.exec(
+        trimmed,
+      );
+      if (jsonMatch?.[1]) return { kind: 'token', value: jsonMatch[1].trim() };
+    }
+  }
+
+  const spDcMatch = /(?:^|[;\s])sp_dc=([^;\s"']+)/i.exec(trimmed);
+  if (spDcMatch?.[1]) {
+    return { kind: 'cookie', value: spDcMatch[1].trim() };
+  }
+
+  const bearerCleaned = trimmed
+    .replace(/^authorization\s*:\s*/i, '')
+    .replace(/^bearer\s+/i, '')
+    .trim();
+
+  if (/^BQ[A-Za-z0-9._-]{20,}$/.test(bearerCleaned)) {
+    return { kind: 'token', value: bearerCleaned };
+  }
+
+  if (/^AQ[A-Za-z0-9._-]{20,}$/.test(bearerCleaned)) {
+    return { kind: 'cookie', value: bearerCleaned };
+  }
+
+  if (/^[A-Za-z0-9._-]{30,}$/.test(bearerCleaned)) {
+    return { kind: 'token', value: bearerCleaned };
+  }
+
+  return { kind: 'unknown', value: '' };
+}
+
+export async function loginWithSpotifyTokenOrCookie(
+  credential: string,
+): Promise<{ ok: boolean; profile?: AccountProfile; error?: string }> {
+  const parsed = parseClientSpotifyCredential(credential);
+  if (parsed.kind === 'unknown' || !parsed.value) {
+    return {
+      ok: false,
+      error:
+        'Unrecognized format. Paste your Spotify Access Token (starts with BQ...) or sp_dc=... cookie from open.spotify.com.',
+    };
+  }
+
+  // Verify Bearer tokens directly from the user's browser first so shared cloud server IPs do not trigger Spotify HTTP 429 rate limits
+  if (parsed.kind === 'token') {
+    const meRes = await spotifyWebApiGet<{
+      id?: string;
+      display_name?: string;
+      email?: string;
+      product?: string;
+      images?: Array<{ url?: string }>;
+    }>(parsed.value, '/me');
+
+    if (meRes.data) {
+      savePkceSession({
+        accessToken: parsed.value,
+        expiresAt: Date.now() + 55 * 60 * 1000,
+        clientId: 'session_token',
+      });
+
+      return {
+        ok: true,
+        profile: {
+          id: meRes.data.id,
+          displayName: meRes.data.display_name || 'Spotify Listener',
+          email: meRes.data.email,
+          product: meRes.data.product || 'open',
+          avatarUrl: meRes.data.images?.[0]?.url,
+          connected: true,
+        },
+      };
+    }
+
+    if (meRes.status === 401) {
+      return {
+        ok: false,
+        error:
+          'This Spotify token has expired or is invalid. Copy a fresh Authorization Bearer BQ... token from open.spotify.com.',
+      };
+    }
+    if (meRes.status === 403) {
+      return {
+        ok: false,
+        error:
+          'Spotify returned 403 Forbidden for this token. Use a fresh web-player Authorization Bearer token from open.spotify.com.',
+      };
+    }
+    if (meRes.status === 429) {
+      const waitHint = meRes.retryAfter ? ` (retry after ~${meRes.retryAfter}s)` : '';
+      return {
+        ok: false,
+        error: `Spotify temporarily rate-limited your browser${waitHint}. Wait a few seconds and click Sign In again.`,
+      };
+    }
+  }
+
+  // Cookie (sp_dc=...) or browser CORS fallback goes through backend
+  const backend = await fetchBackendJson<{
+    ok?: boolean;
+    profile?: AccountProfile;
+    error?: string;
+  }>('/api/auth/token-login', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ credential }),
+  });
+
+  if (backend.available) {
+    if (backend.ok && backend.data?.ok && backend.data.profile) {
+      return { ok: true, profile: backend.data.profile };
+    }
+    return {
+      ok: false,
+      error: backend.data?.error || 'Could not verify Spotify token or cookie.',
+    };
+  }
+
+  if (parsed.kind === 'cookie') {
+    return {
+      ok: false,
+      error:
+        'Browser-only hosting cannot exchange raw sp_dc cookies across domains. Paste your Spotify Access Token (Authorization: Bearer BQ... from DevTools Network on open.spotify.com) instead.',
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Could not reach Spotify to verify this token. Check your connection and try again.',
+  };
+}
+
 export async function getAuthStatus(): Promise<AuthStatusResult> {
+  // Check browser-verified token first so client-verified sessions are never shadowed by server IP limits
+  const browserToken = await getValidPkceToken();
+  if (browserToken) {
+    const meRes = await spotifyWebApiGet<{
+      id?: string;
+      display_name?: string;
+      email?: string;
+      product?: string;
+      images?: Array<{ url?: string }>;
+    }>(browserToken, '/me');
+
+    if (meRes.data) {
+      return {
+        connected: true,
+        configured: true,
+        mode: 'pkce',
+        authError: null,
+        profile: {
+          id: meRes.data.id,
+          displayName: meRes.data.display_name || 'Spotify Listener',
+          email: meRes.data.email,
+          product: meRes.data.product || 'open',
+          avatarUrl: meRes.data.images?.[0]?.url,
+          connected: true,
+        },
+      };
+    }
+
+    if (meRes.status === 401 || meRes.status === 403) {
+      savePkceSession(null);
+    } else if (meRes.status === 429) {
+      // Keep browser session on transient 429 without wiping credentials
+      return {
+        connected: true,
+        configured: true,
+        mode: 'pkce',
+        authError: null,
+        profile: {
+          displayName: 'Spotify Listener',
+          connected: true,
+        },
+      };
+    }
+  }
+
   const backend = await fetchBackendJson<{
     connected?: boolean;
     configured?: boolean;
@@ -329,62 +538,19 @@ export async function getAuthStatus(): Promise<AuthStatusResult> {
   if (backend.available && backend.data) {
     return {
       connected: Boolean(backend.data.connected),
-      configured: Boolean(backend.data.configured),
+      configured: backend.data.configured ?? true,
       mode: 'express',
       authError: backend.data.authError ?? null,
       profile: backend.data.profile ?? null,
     };
   }
 
-  // Static / GitHub Pages PKCE mode
-  const clientId = getPublicSpotifyClientId();
-  const token = await getValidPkceToken();
-  if (!token) {
-    return {
-      connected: false,
-      configured: Boolean(clientId),
-      mode: 'pkce',
-      authError: null,
-      profile: null,
-    };
-  }
-
-  const meRes = await spotifyWebApiGet<{
-    id?: string;
-    display_name?: string;
-    email?: string;
-    product?: string;
-    images?: Array<{ url?: string }>;
-  }>(token, '/me');
-
-  if (!meRes.data) {
-    const authError =
-      meRes.status === 403
-        ? 'Spotify returned 403 Forbidden: in Spotify Developer Dashboard > Settings > User Management, add your Spotify email address to the allowlist.'
-        : 'Spotify session expired or unauthorized. Please click Spotify Login again.';
-    if (meRes.status === 401) savePkceSession(null);
-    return {
-      connected: false,
-      configured: Boolean(clientId),
-      mode: 'pkce',
-      authError,
-      profile: null,
-    };
-  }
-
   return {
-    connected: true,
-    configured: Boolean(clientId),
+    connected: false,
+    configured: true,
     mode: 'pkce',
     authError: null,
-    profile: {
-      id: meRes.data.id,
-      displayName: meRes.data.display_name || 'Spotify Listener',
-      email: meRes.data.email,
-      product: meRes.data.product || 'open',
-      avatarUrl: meRes.data.images?.[0]?.url,
-      connected: true,
-    },
+    profile: null,
   };
 }
 
@@ -419,29 +585,27 @@ export async function beginAuthPopupUrl(): Promise<{
 }
 
 export async function logoutAuth(): Promise<void> {
+  savePkceSession(null);
   if (detectedBackendMode !== 'static') {
-    const backend = await fetchBackendJson('/api/auth/logout', {
+    await fetchBackendJson('/api/auth/logout', {
       method: 'POST',
       credentials: 'include',
     });
-    if (backend.available) return;
   }
-  savePkceSession(null);
 }
 
 export async function fetchSpotifyUserFeed(): Promise<SpotifyUserFeed | null> {
-  const backend = await fetchBackendJson<SpotifyUserFeed>('/api/spotify/feed', {
-    credentials: 'include',
-  });
-  if (backend.available) {
-    return backend.ok ? backend.data : null;
-  }
-
-  const token = await getValidPkceToken();
-  if (!token) return null;
-
-  const [playlistsRaw, savedTracksRaw, recentRaw, topTracksRaw, topArtistsRaw, categoriesRaw] =
-    await Promise.all([
+  const browserToken = await getValidPkceToken();
+  if (browserToken) {
+    const [
+      playlistsRaw,
+      savedAlbumsRaw,
+      savedTracksRaw,
+      recentRaw,
+      topTracksRaw,
+      topArtistsRaw,
+      categoriesRaw,
+    ] = await Promise.all([
       spotifyWebApiGet<{
         items?: Array<{
           id?: string;
@@ -452,17 +616,30 @@ export async function fetchSpotifyUserFeed(): Promise<SpotifyUserFeed | null> {
           tracks?: { total?: number };
           owner?: { display_name?: string };
         }>;
-      }>(token, '/me/playlists?limit=24'),
+      }>(browserToken, '/me/playlists?limit=24'),
+      spotifyWebApiGet<{
+        items?: Array<{
+          album?: {
+            id?: string;
+            uri?: string;
+            name?: string;
+            total_tracks?: number;
+            images?: Array<{ url?: string }>;
+            artists?: Array<{ name?: string }>;
+            tracks?: { items?: RawSpotifyTrack[] };
+          };
+        }>;
+      }>(browserToken, '/me/albums?limit=16'),
       spotifyWebApiGet<{ items?: Array<{ track?: RawSpotifyTrack }> }>(
-        token,
+        browserToken,
         '/me/tracks?limit=25',
       ),
       spotifyWebApiGet<{ items?: Array<{ track?: RawSpotifyTrack }> }>(
-        token,
+        browserToken,
         '/me/player/recently-played?limit=20',
       ),
       spotifyWebApiGet<{ items?: RawSpotifyTrack[] }>(
-        token,
+        browserToken,
         '/me/top/tracks?limit=20&time_range=short_term',
       ),
       spotifyWebApiGet<{
@@ -473,7 +650,7 @@ export async function fetchSpotifyUserFeed(): Promise<SpotifyUserFeed | null> {
           followers?: { total?: number };
           images?: Array<{ url?: string }>;
         }>;
-      }>(token, '/me/top/artists?limit=12&time_range=medium_term'),
+      }>(browserToken, '/me/top/artists?limit=12&time_range=medium_term'),
       spotifyWebApiGet<{
         categories?: {
           items?: Array<{
@@ -482,61 +659,82 @@ export async function fetchSpotifyUserFeed(): Promise<SpotifyUserFeed | null> {
             icons?: Array<{ url?: string }>;
           }>;
         };
-      }>(token, '/browse/categories?limit=12'),
+      }>(browserToken, '/browse/categories?limit=12'),
     ]);
 
-  return {
-    userPlaylists: (playlistsRaw.data?.items ?? [])
-      .filter((p) => Boolean(p.id && p.name))
-      .map((p) => ({
-        id: p.id!,
-        uri: p.uri || `spotify:playlist:${p.id}`,
-        name: p.name!,
-        description: p.description || '',
-        imageUrl: p.images?.[0]?.url,
-        trackCount: p.tracks?.total ?? 0,
-        ownerName: p.owner?.display_name || 'You',
-        tracks: [],
-      })),
-    likedTracks: (savedTracksRaw.data?.items ?? [])
-      .map((i) => normalizeSpotifyTrack(i.track))
-      .filter((t): t is SpotifyTrack => Boolean(t)),
-    recentTracks: (recentRaw.data?.items ?? [])
-      .map((i) => normalizeSpotifyTrack(i.track))
-      .filter((t): t is SpotifyTrack => Boolean(t)),
-    topTracks: (topTracksRaw.data?.items ?? [])
-      .map((t) => normalizeSpotifyTrack(t))
-      .filter((t): t is SpotifyTrack => Boolean(t)),
-    topArtists: (topArtistsRaw.data?.items ?? [])
-      .filter((a) => Boolean(a.id && a.name))
-      .map((a) => ({
-        id: a.id!,
-        name: a.name!,
-        imageUrl: a.images?.[0]?.url,
-        genres: a.genres?.slice(0, 3) ?? [],
-        followers: a.followers?.total,
-      })),
-    categories: (categoriesRaw.data?.categories?.items ?? [])
-      .filter((c) => Boolean(c.id && c.name))
-      .map((c) => ({
-        id: c.id!,
-        name: c.name!,
-        imageUrl: c.icons?.[0]?.url,
-      })),
-  };
+    return {
+      userPlaylists: (playlistsRaw.data?.items ?? [])
+        .filter((p) => Boolean(p.id && p.name))
+        .map((p) => ({
+          id: p.id!,
+          uri: p.uri || `spotify:playlist:${p.id}`,
+          name: p.name!,
+          description: p.description || '',
+          imageUrl: p.images?.[0]?.url,
+          trackCount: p.tracks?.total ?? 0,
+          ownerName: p.owner?.display_name || 'You',
+          tracks: [],
+        })),
+      savedAlbums: (savedAlbumsRaw.data?.items ?? [])
+        .filter((entry) => Boolean(entry.album?.id && entry.album?.name))
+        .map((entry) => {
+          const alb = entry.album!;
+          const albumArt = alb.images?.[0]?.url;
+          const albumName = alb.name!;
+          const albumTracks = (alb.tracks?.items ?? [])
+            .map((t) => normalizeSpotifyTrack(t, albumName, albumArt))
+            .filter((t): t is SpotifyTrack => Boolean(t));
+          return {
+            id: alb.id!,
+            uri: alb.uri || `spotify:album:${alb.id}`,
+            name: albumName,
+            description: alb.artists?.map((a) => a.name).filter(Boolean).join(', ') || 'Album',
+            imageUrl: albumArt,
+            trackCount: alb.total_tracks ?? albumTracks.length,
+            ownerName: alb.artists?.[0]?.name || 'Album',
+            tracks: albumTracks,
+          };
+        }),
+      likedTracks: (savedTracksRaw.data?.items ?? [])
+        .map((i) => normalizeSpotifyTrack(i.track))
+        .filter((t): t is SpotifyTrack => Boolean(t)),
+      recentTracks: (recentRaw.data?.items ?? [])
+        .map((i) => normalizeSpotifyTrack(i.track))
+        .filter((t): t is SpotifyTrack => Boolean(t)),
+      topTracks: (topTracksRaw.data?.items ?? [])
+        .map((t) => normalizeSpotifyTrack(t))
+        .filter((t): t is SpotifyTrack => Boolean(t)),
+      topArtists: (topArtistsRaw.data?.items ?? [])
+        .filter((a) => Boolean(a.id && a.name))
+        .map((a) => ({
+          id: a.id!,
+          name: a.name!,
+          imageUrl: a.images?.[0]?.url,
+          genres: a.genres?.slice(0, 3) ?? [],
+          followers: a.followers?.total,
+        })),
+      categories: (categoriesRaw.data?.categories?.items ?? [])
+        .filter((c) => Boolean(c.id && c.name))
+        .map((c) => ({
+          id: c.id!,
+          name: c.name!,
+          imageUrl: c.icons?.[0]?.url,
+        })),
+    };
+  }
+
+  const backend = await fetchBackendJson<SpotifyUserFeed>('/api/spotify/feed', {
+    credentials: 'include',
+  });
+  if (backend.available) {
+    return backend.ok ? backend.data : null;
+  }
+  return null;
 }
 
 export async function fetchSpotifyPlaylistById(
   id: string,
 ): Promise<SpotifyPlaylist | null> {
-  const backend = await fetchBackendJson<{ playlist?: SpotifyPlaylist }>(
-    `/api/spotify/playlist/${encodeURIComponent(id)}`,
-    { credentials: 'include' },
-  );
-  if (backend.available) {
-    return backend.ok ? backend.data?.playlist ?? null : null;
-  }
-
   const token = await getValidPkceToken();
   if (token) {
     const res = await spotifyWebApiGet<{
@@ -591,6 +789,14 @@ export async function fetchSpotifyPlaylistById(
     }
   }
 
+  const backend = await fetchBackendJson<{ playlist?: SpotifyPlaylist }>(
+    `/api/spotify/playlist/${encodeURIComponent(id)}`,
+    { credentials: 'include' },
+  );
+  if (backend.available) {
+    return backend.ok ? backend.data?.playlist ?? null : null;
+  }
+
   return fetchStaticSpotifyEmbedViaMicrolink('playlist', id);
 }
 
@@ -599,6 +805,59 @@ export async function fetchSpotifyArtistDetails(id: string): Promise<{
   topTracks: SpotifyTrack[];
   albums: SpotifyPlaylist[];
 }> {
+  const token = await getValidPkceToken();
+  if (token) {
+    const [artistRes, topRes, albumsRes] = await Promise.all([
+      spotifyWebApiGet<{
+        id?: string;
+        name?: string;
+        genres?: string[];
+        followers?: { total?: number };
+        images?: Array<{ url?: string }>;
+      }>(token, `/artists/${encodeURIComponent(id)}`),
+      spotifyWebApiGet<{ tracks?: RawSpotifyTrack[] }>(
+        token,
+        `/artists/${encodeURIComponent(id)}/top-tracks`,
+      ),
+      spotifyWebApiGet<{
+        items?: Array<{
+          id?: string;
+          uri?: string;
+          name?: string;
+          images?: Array<{ url?: string }>;
+          total_tracks?: number;
+          release_date?: string;
+        }>;
+      }>(token, `/artists/${encodeURIComponent(id)}/albums?include_groups=album,single&limit=12`),
+    ]);
+
+    return {
+      artist: artistRes.data?.id
+        ? {
+            id: artistRes.data.id,
+            name: artistRes.data.name || 'Artist',
+            genres: artistRes.data.genres?.slice(0, 4) ?? [],
+            followers: artistRes.data.followers?.total ?? 0,
+            imageUrl: artistRes.data.images?.[0]?.url,
+          }
+        : null,
+      topTracks: (topRes.data?.tracks ?? [])
+        .map((t) => normalizeSpotifyTrack(t))
+        .filter((t): t is SpotifyTrack => Boolean(t)),
+      albums: (albumsRes.data?.items ?? [])
+        .filter((a) => Boolean(a.id))
+        .map((a) => ({
+          id: a.id!,
+          uri: a.uri || `spotify:album:${a.id}`,
+          name: a.name || 'Album',
+          imageUrl: a.images?.[0]?.url,
+          trackCount: a.total_tracks ?? 0,
+          ownerName: a.release_date?.slice(0, 4) || 'Album',
+          tracks: [],
+        })),
+    };
+  }
+
   const backend = await fetchBackendJson<{
     artist?: SpotifyArtist;
     topTracks?: SpotifyTrack[];
@@ -614,88 +873,72 @@ export async function fetchSpotifyArtistDetails(id: string): Promise<{
     };
   }
 
-  const token = await getValidPkceToken();
-  if (!token) return { artist: null, topTracks: [], albums: [] };
-
-  const [artistRes, topRes, albumsRes] = await Promise.all([
-    spotifyWebApiGet<{
-      id?: string;
-      name?: string;
-      genres?: string[];
-      followers?: { total?: number };
-      images?: Array<{ url?: string }>;
-    }>(token, `/artists/${encodeURIComponent(id)}`),
-    spotifyWebApiGet<{ tracks?: RawSpotifyTrack[] }>(
-      token,
-      `/artists/${encodeURIComponent(id)}/top-tracks`,
-    ),
-    spotifyWebApiGet<{
-      items?: Array<{
-        id?: string;
-        uri?: string;
-        name?: string;
-        images?: Array<{ url?: string }>;
-        total_tracks?: number;
-        release_date?: string;
-      }>;
-    }>(token, `/artists/${encodeURIComponent(id)}/albums?include_groups=album,single&limit=12`),
-  ]);
-
-  return {
-    artist: artistRes.data?.id
-      ? {
-          id: artistRes.data.id,
-          name: artistRes.data.name || 'Artist',
-          genres: artistRes.data.genres?.slice(0, 4) ?? [],
-          followers: artistRes.data.followers?.total ?? 0,
-          imageUrl: artistRes.data.images?.[0]?.url,
-        }
-      : null,
-    topTracks: (topRes.data?.tracks ?? [])
-      .map((t) => normalizeSpotifyTrack(t))
-      .filter((t): t is SpotifyTrack => Boolean(t)),
-    albums: (albumsRes.data?.items ?? [])
-      .filter((a) => Boolean(a.id))
-      .map((a) => ({
-        id: a.id!,
-        uri: a.uri || `spotify:album:${a.id}`,
-        name: a.name || 'Album',
-        imageUrl: a.images?.[0]?.url,
-        trackCount: a.total_tracks ?? 0,
-        ownerName: a.release_date?.slice(0, 4) || 'Album',
-        tracks: [],
-      })),
-  };
+  return { artist: null, topTracks: [], albums: [] };
 }
 
 export async function toggleSpotifyTrackLike(
   trackId: string,
   liked: boolean,
 ): Promise<void> {
+  const token = await getValidPkceToken();
+  if (token) {
+    await fetch(
+      `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(trackId)}`,
+      {
+        method: liked ? 'PUT' : 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    ).catch(() => {});
+    return;
+  }
+
   if (detectedBackendMode !== 'static') {
-    const backend = await fetchBackendJson('/api/spotify/library/toggle', {
+    await fetchBackendJson('/api/spotify/library/toggle', {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ trackId, liked }),
     });
-    if (backend.available) return;
   }
-
-  const token = await getValidPkceToken();
-  if (!token) return;
-  await fetch(
-    `https://api.spotify.com/v1/me/tracks?ids=${encodeURIComponent(trackId)}`,
-    {
-      method: liked ? 'PUT' : 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    },
-  ).catch(() => {});
 }
 
 export async function createSpotifyUserPlaylist(
   name: string,
 ): Promise<SpotifyPlaylist | null> {
+  const token = await getValidPkceToken();
+  if (token) {
+    const meRes = await spotifyWebApiGet<{ id?: string }>(token, '/me');
+    if (meRes.data?.id) {
+      const resp = await fetch(
+        `https://api.spotify.com/v1/users/${encodeURIComponent(meRes.data.id)}/playlists`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ name, public: false }),
+        },
+      ).catch(() => null);
+
+      if (resp && resp.ok) {
+        const created = (await resp.json()) as {
+          id: string;
+          uri: string;
+          name: string;
+        };
+        return {
+          id: created.id,
+          uri: created.uri,
+          name: created.name,
+          trackCount: 0,
+          ownerName: 'You',
+          tracks: [],
+        };
+      }
+    }
+  }
+
   if (detectedBackendMode !== 'static') {
     const backend = await fetchBackendJson<{ playlist?: SpotifyPlaylist }>(
       '/api/spotify/playlists/create',
@@ -711,38 +954,7 @@ export async function createSpotifyUserPlaylist(
     }
   }
 
-  const token = await getValidPkceToken();
-  if (!token) return null;
-
-  const meRes = await spotifyWebApiGet<{ id?: string }>(token, '/me');
-  if (!meRes.data?.id) return null;
-
-  const resp = await fetch(
-    `https://api.spotify.com/v1/users/${encodeURIComponent(meRes.data.id)}/playlists`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ name, public: false }),
-    },
-  ).catch(() => null);
-
-  if (!resp || !resp.ok) return null;
-  const created = (await resp.json()) as {
-    id: string;
-    uri: string;
-    name: string;
-  };
-  return {
-    id: created.id,
-    uri: created.uri,
-    name: created.name,
-    trackCount: 0,
-    ownerName: 'You',
-    tracks: [],
-  };
+  return null;
 }
 
 // --- CORS-SAFE STATIC FULL-LENGTH MUSIC, SPOTIFY EMBED & LYRICS ---
@@ -800,14 +1012,16 @@ async function searchPipedTracks(
   q: string,
   filter: 'music_songs' | 'videos',
   limit = 16,
-  sourceTag = filter === 'videos' ? 'Creator / Edit' : 'Full Stream',
+  sourceTag = 'YouTube',
 ): Promise<SpotifyTrack[]> {
   try {
     const params = new URLSearchParams({
       q: q.slice(0, 140),
       filter,
     });
-    const resp = await fetch(`${PIPED_SEARCH_BASE}/search?${params.toString()}`);
+    const resp = await fetch(`${PIPED_SEARCH_BASE}/search?${params.toString()}`, {
+      signal: AbortSignal.timeout(2600),
+    });
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
       items?: Array<{
@@ -831,7 +1045,7 @@ async function searchPipedTracks(
         uri: `nimbus:yt:${vid}`,
         name: item.title,
         artists: [item.uploaderName || 'Artist'],
-        album: filter === 'videos' ? 'Creator Upload & Edit' : 'Full Track',
+        album: filter === 'videos' ? 'YouTube Upload & Edit' : 'YouTube Music',
         albumArt: item.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
         durationMs: (item.duration && item.duration > 0 ? item.duration : 180) * 1000,
         youtubeVideoId: vid,
@@ -855,7 +1069,9 @@ async function searchJioSaavnTracks(
       query: q.slice(0, 120),
       limit: String(limit),
     });
-    const resp = await fetch(`${JIOSAAVN_SEARCH_BASE}/search/songs?${params.toString()}`);
+    const resp = await fetch(`${JIOSAAVN_SEARCH_BASE}/search/songs?${params.toString()}`, {
+      signal: AbortSignal.timeout(2600),
+    });
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
       data?: {
@@ -896,7 +1112,7 @@ async function searchJioSaavnTracks(
           durationMs: (Number.isFinite(durSec) && durSec > 0 ? durSec : 180) * 1000,
           streamUrl: bestStream,
           previewUrl: null,
-          sourceTag: 'Full Audio',
+          sourceTag: 'JioSaavn 320k',
         };
       });
   } catch {
@@ -915,6 +1131,7 @@ async function searchAudiusTracks(
     });
     const resp = await fetch(
       `https://discoveryprovider.audius.co/v1/tracks/search?${params.toString()}`,
+      { signal: AbortSignal.timeout(2600) },
     );
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
@@ -941,7 +1158,45 @@ async function searchAudiusTracks(
         durationMs: (t.duration ?? 180) * 1000,
         streamUrl: `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(t.id!)}/stream?app_name=Nimbus`,
         previewUrl: null,
-        sourceTag: 'Creator / Full Stream',
+        sourceTag: 'Audius',
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchAudiusPlaylists(
+  q: string,
+  limit = 8,
+): Promise<SpotifyPlaylist[]> {
+  try {
+    const resp = await fetch(
+      `https://discoveryprovider.audius.co/v1/playlists/search?query=${encodeURIComponent(q.slice(0, 120))}&app_name=Nimbus`,
+      { signal: AbortSignal.timeout(2600) },
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      data?: Array<{
+        id?: string;
+        playlist_name?: string;
+        description?: string;
+        artwork?: { '480x480'?: string; '150x150'?: string };
+        user?: { name?: string };
+        playlist_contents?: Array<unknown>;
+      }>;
+    };
+    return (data.data ?? [])
+      .filter((pl) => Boolean(pl.id && pl.playlist_name))
+      .slice(0, limit)
+      .map((pl) => ({
+        id: `audius_pl_${pl.id}`,
+        uri: `nimbus:audius:playlist:${pl.id}`,
+        name: pl.playlist_name || 'Playlist',
+        description: pl.description || 'Audius Playlist',
+        imageUrl: pl.artwork?.['480x480'] || pl.artwork?.['150x150'],
+        trackCount: pl.playlist_contents?.length ?? 0,
+        ownerName: `Audius · ${pl.user?.name || 'Creator'}`,
+        tracks: [],
       }));
   } catch {
     return [];
@@ -960,6 +1215,7 @@ async function searchItunesTracks(
     });
     const resp = await fetch(
       `https://itunes.apple.com/search?${params.toString()}`,
+      { signal: AbortSignal.timeout(2400) },
     );
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
@@ -985,41 +1241,97 @@ async function searchItunesTracks(
         albumArt: item.artworkUrl100?.replace('100x100bb', '400x400bb'),
         durationMs: item.trackTimeMillis ?? 180000,
         previewUrl: item.previewUrl ?? null,
-        sourceTag: 'Official',
+        sourceTag: 'Apple iTunes (30s)',
       }));
   } catch {
     return [];
   }
 }
 
-export async function searchCatalogTracks(
+export async function searchCatalog(
   q: string,
   scope: SearchScope,
-): Promise<SpotifyTrack[]> {
-  const backend = await fetchBackendJson<{ tracks?: SpotifyTrack[] }>(
-    `/api/music/search?q=${encodeURIComponent(q)}&scope=${scope}`,
-  );
+): Promise<{ tracks: SpotifyTrack[]; playlists: SpotifyPlaylist[] }> {
+  const token = await getValidPkceToken();
+
+  const browserSpotifySearchPromise = token
+    ? spotifyWebApiGet<{
+        tracks?: { items?: RawSpotifyTrack[] };
+        playlists?: {
+          items?: Array<{
+            id?: string;
+            uri?: string;
+            name?: string;
+            description?: string;
+            images?: Array<{ url?: string }>;
+            owner?: { display_name?: string };
+            tracks?: { total?: number };
+          } | null>;
+        };
+      }>(token, `/search?q=${encodeURIComponent(q)}&type=track,playlist&limit=10`)
+    : Promise.resolve(null);
+
+  const backendPromise = fetchBackendJson<{
+    tracks?: SpotifyTrack[];
+    playlists?: SpotifyPlaylist[];
+  }>(`/api/music/search?q=${encodeURIComponent(q)}&scope=${scope}`);
+
+  const [backend, browserSp] = await Promise.all([
+    backendPromise,
+    browserSpotifySearchPromise,
+  ]);
+
+  const browserSpTracks = (browserSp?.data?.tracks?.items ?? [])
+    .map((t) => normalizeSpotifyTrack(t))
+    .filter((t): t is SpotifyTrack => Boolean(t));
+  const browserSpPlaylists: SpotifyPlaylist[] = (
+    browserSp?.data?.playlists?.items ?? []
+  )
+    .filter((pl): pl is NonNullable<typeof pl> => Boolean(pl && pl.id && pl.name))
+    .map((pl) => ({
+      id: pl.id!,
+      uri: pl.uri || `spotify:playlist:${pl.id}`,
+      name: pl.name!,
+      description: pl.description || 'Spotify Playlist',
+      imageUrl: pl.images?.[0]?.url,
+      trackCount: pl.tracks?.total ?? 0,
+      ownerName: `Spotify · ${pl.owner?.display_name || 'Spotify'}`,
+      tracks: [],
+    }));
+
   if (backend.available) {
-    return backend.ok ? backend.data?.tracks ?? [] : [];
+    const serverTracks = backend.ok ? backend.data?.tracks ?? [] : [];
+    const serverPlaylists = backend.ok ? backend.data?.playlists ?? [] : [];
+    const seenT = new Set<string>();
+    const tracks: SpotifyTrack[] = [];
+    for (const t of [...browserSpTracks, ...serverTracks]) {
+      if (seenT.has(t.id)) continue;
+      seenT.add(t.id);
+      tracks.push(t);
+    }
+    const seenP = new Set<string>();
+    const playlists: SpotifyPlaylist[] = [];
+    for (const pl of [...browserSpPlaylists, ...serverPlaylists]) {
+      if (seenP.has(pl.id)) continue;
+      seenP.add(pl.id);
+      playlists.push(pl);
+    }
+    return { tracks: tracks.slice(0, 32), playlists: playlists.slice(0, 16) };
   }
 
+  const audiusPlaylistsPromise = searchAudiusPlaylists(q, 8);
+
   if (scope === 'official') {
-    const token = await getValidPkceToken();
-    const [jio, pipedSongs, spTracks] = await Promise.all([
+    const [jio, pipedSongs, itunes, auPlaylists] = await Promise.all([
       searchJioSaavnTracks(q, 14),
-      searchPipedTracks(q, 'music_songs', 14, 'Official / Full'),
-      token
-        ? spotifyWebApiGet<{ tracks?: { items?: RawSpotifyTrack[] } }>(
-            token,
-            `/search?q=${encodeURIComponent(q)}&type=track&limit=10`,
-          ).then((r) =>
-            (r.data?.tracks?.items ?? [])
-              .map((t) => normalizeSpotifyTrack(t))
-              .filter((t): t is SpotifyTrack => Boolean(t)),
-          )
-        : Promise.resolve([]),
+      searchPipedTracks(q, 'music_songs', 14, 'YouTube'),
+      searchItunesTracks(q, 8),
+      audiusPlaylistsPromise,
     ]);
-    return [...spTracks, ...jio, ...pipedSongs].slice(0, 28);
+    return {
+      tracks: [...browserSpTracks, ...jio, ...pipedSongs, ...itunes].slice(0, 30),
+      playlists: [...browserSpPlaylists, ...auPlaylists].slice(0, 14),
+    };
   }
 
   if (scope === 'creators') {
@@ -1027,10 +1339,11 @@ export async function searchCatalogTracks(
       q,
     );
     const creatorQ = hasModifier ? q : `${q} cover remix edit`;
-    const [pipedDirect, pipedEdits, audius] = await Promise.all([
-      searchPipedTracks(q, 'videos', 12, 'Creator / Edit'),
-      hasModifier ? Promise.resolve([]) : searchPipedTracks(creatorQ, 'videos', 12, 'Creator / Edit'),
+    const [pipedDirect, pipedEdits, audius, auPlaylists] = await Promise.all([
+      searchPipedTracks(q, 'videos', 12, 'YouTube'),
+      hasModifier ? Promise.resolve([]) : searchPipedTracks(creatorQ, 'videos', 12, 'YouTube'),
       searchAudiusTracks(q, 10),
+      audiusPlaylistsPromise,
     ]);
     const seen = new Set<string>();
     const out: SpotifyTrack[] = [];
@@ -1039,86 +1352,256 @@ export async function searchCatalogTracks(
       seen.add(t.id);
       out.push(t);
     }
-    return out.slice(0, 28);
+    return {
+      tracks: out.slice(0, 28),
+      playlists: [...browserSpPlaylists, ...auPlaylists].slice(0, 14),
+    };
   }
 
-  const [jioTracks, pipedSongs, pipedVideos, audiusTracks] = await Promise.all([
+  const [jioTracks, pipedSongs, pipedVideos, audiusTracks, auPlaylists] = await Promise.all([
     searchJioSaavnTracks(q, 10),
-    searchPipedTracks(q, 'music_songs', 10, 'Full Stream'),
-    searchPipedTracks(q, 'videos', 8, 'Creator / Edit'),
+    searchPipedTracks(q, 'music_songs', 10, 'YouTube'),
+    searchPipedTracks(q, 'videos', 8, 'YouTube'),
     searchAudiusTracks(q, 8),
+    audiusPlaylistsPromise,
   ]);
 
   const combined: SpotifyTrack[] = [];
   const seen = new Set<string>();
   const maxLen = Math.max(
+    browserSpTracks.length,
     jioTracks.length,
     pipedSongs.length,
     pipedVideos.length,
     audiusTracks.length,
   );
   for (let i = 0; i < maxLen; i++) {
-    for (const candidate of [jioTracks[i], pipedSongs[i], pipedVideos[i], audiusTracks[i]]) {
+    for (const candidate of [
+      browserSpTracks[i],
+      jioTracks[i],
+      pipedSongs[i],
+      pipedVideos[i],
+      audiusTracks[i],
+    ]) {
       if (candidate && !seen.has(candidate.id)) {
         seen.add(candidate.id);
         combined.push(candidate);
       }
     }
   }
-  return combined.slice(0, 30);
+  return {
+    tracks: combined.slice(0, 30),
+    playlists: [...browserSpPlaylists, ...auPlaylists].slice(0, 14),
+  };
+}
+
+export async function searchCatalogTracks(
+  q: string,
+  scope: SearchScope,
+): Promise<SpotifyTrack[]> {
+  const { tracks } = await searchCatalog(q, scope);
+  return tracks;
+}
+
+export async function fetchExternalPlaylistById(
+  prefixedId: string,
+): Promise<SpotifyPlaylist | null> {
+  const isDeezer = prefixedId.startsWith('deezer_pl_');
+  const isAudius = prefixedId.startsWith('audius_pl_');
+  if (!isDeezer && !isAudius) {
+    return fetchSpotifyPlaylistById(prefixedId);
+  }
+
+  const source = isDeezer ? 'deezer' : 'audius';
+  const rawId = prefixedId.replace(/^(deezer_pl_|audius_pl_)/, '');
+
+  const backend = await fetchBackendJson<{ playlist?: SpotifyPlaylist }>(
+    `/api/music/external-playlist?source=${source}&id=${encodeURIComponent(rawId)}`,
+  );
+  if (backend.available && backend.ok && backend.data?.playlist) {
+    return backend.data.playlist;
+  }
+
+  if (source === 'audius') {
+    try {
+      const [metaResp, tracksResp] = await Promise.all([
+        fetch(
+          `https://discoveryprovider.audius.co/v1/playlists/${encodeURIComponent(rawId)}?app_name=Nimbus`,
+        ),
+        fetch(
+          `https://discoveryprovider.audius.co/v1/playlists/${encodeURIComponent(rawId)}/tracks?app_name=Nimbus`,
+        ),
+      ]);
+      const metaJson = metaResp.ok
+        ? ((await metaResp.json()) as {
+            data?: Array<{
+              playlist_name?: string;
+              description?: string;
+              artwork?: { '480x480'?: string };
+              user?: { name?: string };
+            }>;
+          })
+        : { data: [] };
+      const trJson = tracksResp.ok
+        ? ((await tracksResp.json()) as {
+            data?: Array<{
+              id?: string;
+              title?: string;
+              duration?: number;
+              genre?: string;
+              user?: { name?: string };
+              artwork?: { '480x480'?: string; '150x150'?: string };
+            }>;
+          })
+        : { data: [] };
+      const meta = metaJson.data?.[0];
+      const tracks: SpotifyTrack[] = (trJson.data ?? [])
+        .filter((t) => Boolean(t.id && t.title))
+        .map((t) => ({
+          id: `audius_${t.id}`,
+          uri: `nimbus:audius:${t.id}`,
+          name: t.title || 'Track',
+          artists: [t.user?.name || 'Creator'],
+          album: t.genre || meta?.playlist_name || 'Audius',
+          albumArt: t.artwork?.['480x480'] || t.artwork?.['150x150'] || meta?.artwork?.['480x480'],
+          durationMs: (t.duration ?? 180) * 1000,
+          streamUrl: `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(t.id!)}/stream?app_name=Nimbus`,
+          previewUrl: null,
+          sourceTag: 'Audius',
+        }));
+
+      return {
+        id: prefixedId,
+        uri: `nimbus:audius:playlist:${rawId}`,
+        name: meta?.playlist_name || 'Audius Playlist',
+        description: meta?.description || `Audius Playlist · ${tracks.length} songs`,
+        imageUrl: meta?.artwork?.['480x480'] || tracks[0]?.albumArt,
+        trackCount: tracks.length,
+        ownerName: `Audius · ${meta?.user?.name || 'Creator'}`,
+        tracks,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export interface ResolvedStreamInfo {
+  videoIds: string[];
+  streamUrl?: string | null;
+  previewUrl?: string | null;
+}
+
+const clientStreamResolveCache = new Map<
+  string,
+  { expiresAt: number; data: ResolvedStreamInfo }
+>();
+const inFlightStreamResolves = new Map<string, Promise<ResolvedStreamInfo>>();
+
+export function getCachedTrackStream(
+  title: string,
+  artist: string,
+): ResolvedStreamInfo | null {
+  const key = `${title.trim().toLowerCase()}::${artist.trim().toLowerCase()}`;
+  const hit = clientStreamResolveCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.data;
+  }
+  return null;
 }
 
 export async function resolveFullTrackStream(
   title: string,
   artist: string,
-): Promise<{
-  videoIds: string[];
-  streamUrl?: string | null;
-  previewUrl?: string | null;
-}> {
-  const params = new URLSearchParams({ title, artist });
-  const backend = await fetchBackendJson<{
-    videoIds?: string[];
-    streamUrl?: string | null;
-    previewUrl?: string | null;
-  }>(`/api/music/full-stream?${params.toString()}`);
-
-  if (backend.available && backend.ok && backend.data) {
-    return {
-      videoIds: Array.isArray(backend.data.videoIds)
-        ? backend.data.videoIds
-        : [],
-      streamUrl: backend.data.streamUrl ?? null,
-      previewUrl: backend.data.previewUrl ?? null,
-    };
+): Promise<ResolvedStreamInfo> {
+  const key = `${title.trim().toLowerCase()}::${artist.trim().toLowerCase()}`;
+  const cached = clientStreamResolveCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
   }
 
-  // Static GitHub Pages: resolve full-length streams via Piped (YouTube) & verified JioSaavn 320kbps MP4
-  const cleanQuery = `${title} ${artist}`.trim();
-  const [pipedSongs, pipedVideos, jioMatches, itunesMatches] = await Promise.all([
-    searchPipedTracks(`${cleanQuery} audio`, 'music_songs', 4),
-    searchPipedTracks(`${cleanQuery} audio`, 'videos', 3),
-    searchJioSaavnTracks(cleanQuery, 3),
-    searchItunesTracks(cleanQuery, 2),
-  ]);
+  const pending = inFlightStreamResolves.get(key);
+  if (pending) return pending;
 
-  const videoIds: string[] = [];
-  for (const item of [...pipedSongs, ...pipedVideos]) {
-    if (item.youtubeVideoId && !videoIds.includes(item.youtubeVideoId)) {
-      videoIds.push(item.youtubeVideoId);
-      if (videoIds.length >= 4) break;
+  const task = (async (): Promise<ResolvedStreamInfo> => {
+    const params = new URLSearchParams({ title, artist });
+    const backend = await fetchBackendJson<{
+      videoIds?: string[];
+      streamUrl?: string | null;
+      previewUrl?: string | null;
+    }>(`/api/music/full-stream?${params.toString()}`);
+
+    let resolved: ResolvedStreamInfo;
+    if (backend.available && backend.ok && backend.data) {
+      resolved = {
+        videoIds: Array.isArray(backend.data.videoIds)
+          ? backend.data.videoIds
+          : [],
+        streamUrl: backend.data.streamUrl ?? null,
+        previewUrl: backend.data.previewUrl ?? null,
+      };
+    } else {
+      // Static GitHub Pages: resolve full-length streams via Piped (YouTube) & verified JioSaavn 320kbps MP4
+      const cleanQuery = `${title} ${artist}`.trim();
+      const [pipedSongs, pipedVideos, jioMatches, itunesMatches] = await Promise.all([
+        searchPipedTracks(`${cleanQuery} audio`, 'music_songs', 4, 'YouTube'),
+        searchPipedTracks(`${cleanQuery} audio`, 'videos', 3, 'YouTube'),
+        searchJioSaavnTracks(cleanQuery, 3),
+        searchItunesTracks(cleanQuery, 2),
+      ]);
+
+      const videoIds: string[] = [];
+      for (const item of [...pipedSongs, ...pipedVideos]) {
+        if (item.youtubeVideoId && !videoIds.includes(item.youtubeVideoId)) {
+          videoIds.push(item.youtubeVideoId);
+          if (videoIds.length >= 4) break;
+        }
+      }
+
+      const verifiedJio = jioMatches.find((m) =>
+        isReasonableTrackMatch(m.name, m.artists.join(' '), title, artist),
+      );
+
+      resolved = {
+        videoIds,
+        streamUrl: verifiedJio?.streamUrl ?? null,
+        previewUrl: itunesMatches[0]?.previewUrl ?? null,
+      };
     }
+
+    if (
+      resolved.videoIds.length > 0 ||
+      resolved.streamUrl ||
+      resolved.previewUrl
+    ) {
+      if (clientStreamResolveCache.size > 300) {
+        const firstKey = clientStreamResolveCache.keys().next().value;
+        if (firstKey) clientStreamResolveCache.delete(firstKey);
+      }
+      clientStreamResolveCache.set(key, {
+        expiresAt: Date.now() + 30 * 60 * 1000,
+        data: resolved,
+      });
+    }
+
+    return resolved;
+  })().finally(() => {
+    inFlightStreamResolves.delete(key);
+  });
+
+  inFlightStreamResolves.set(key, task);
+  return task;
+}
+
+export async function prefetchTrackStream(
+  track: SpotifyTrack | null | undefined,
+): Promise<ResolvedStreamInfo | null> {
+  if (!track || track.isLocalFallback || track.streamUrl || track.youtubeVideoId) {
+    return null;
   }
-
-  const verifiedJio = jioMatches.find((m) =>
-    isReasonableTrackMatch(m.name, m.artists.join(' '), title, artist),
-  );
-
-  return {
-    videoIds,
-    streamUrl: verifiedJio?.streamUrl ?? null,
-    previewUrl: itunesMatches[0]?.previewUrl ?? null,
-  };
+  return resolveFullTrackStream(track.name, track.artists[0] || '').catch(() => null);
 }
 
 interface MicrolinkEmbedEntity {
@@ -1205,7 +1688,8 @@ async function fetchStaticSpotifyEmbedViaMicrolink(
         albumArt: coverUrl,
         durationMs: item.duration ?? 180000,
         previewUrl: item.audioPreview?.url ?? null,
-        sourceTag: 'Spotify',
+        sourceTag: 'Spotify (Metadata)',
+        metadataSource: 'Spotify',
       };
     });
 
@@ -1296,14 +1780,18 @@ export async function importPublicSpotifyLink(
   }>(`/api/music/spotify-import?${qs.toString()}`, { credentials: 'include' });
 
   if (backend.available) {
-    return backend.ok && backend.data?.playlist
-      ? { ok: true, playlist: backend.data.playlist }
-      : {
-          ok: false,
-          error:
-            backend.data?.error ||
-            'Could not retrieve songs for this Spotify link.',
-        };
+    if (backend.ok && backend.data?.playlist) {
+      return { ok: true, playlist: backend.data.playlist };
+    }
+    const browserToken = await getValidPkceToken();
+    if (!browserToken) {
+      return {
+        ok: false,
+        error:
+          backend.data?.error ||
+          'Could not retrieve songs for this Spotify link.',
+      };
+    }
   }
 
   // Resolve spotify.link / spoti.fi short links in static mode via Microlink redirect follow
@@ -1450,7 +1938,8 @@ export async function importPublicSpotifyLink(
       durationMs: jio[0]?.durationMs || piped[0]?.durationMs || 180000,
       streamUrl: jio[0]?.streamUrl ?? null,
       youtubeVideoId: piped[0]?.youtubeVideoId,
-      sourceTag: 'Spotify',
+      sourceTag: 'Spotify (Metadata)',
+      metadataSource: 'Spotify',
     };
     return {
       ok: true,

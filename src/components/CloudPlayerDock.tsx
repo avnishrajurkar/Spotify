@@ -150,7 +150,7 @@ export const CloudPlayerDock: React.FC<CloudPlayerDockProps> = ({
             setHovered(false);
             setTouchPinned(false);
           }}
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex justify-center"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex justify-center"
         >
           <motion.div
             layout
@@ -178,23 +178,31 @@ export const CloudPlayerDock: React.FC<CloudPlayerDockProps> = ({
                 title={`${track.name} — hover for controls`}
               >
                 <motion.div
-                  animate={isPlaying ? { scale: [1, 1.04, 1] } : { scale: 1 }}
+                  animate={isPlaying ? { scale: [1, 1.045, 1] } : { scale: 1 }}
                   transition={
                     isPlaying
-                      ? { repeat: Infinity, duration: 2.8, ease: 'easeInOut' }
+                      ? { repeat: Infinity, duration: 2.6, ease: 'easeInOut' }
                       : CLOUD_SPRING
                   }
                   className="relative shrink-0"
                 >
+                  {isPlaying && (
+                    <motion.span
+                      aria-hidden="true"
+                      animate={{ opacity: [0.35, 0.85, 0.35], scale: [0.95, 1.12, 0.95] }}
+                      transition={{ repeat: Infinity, duration: 2.4, ease: 'easeInOut' }}
+                      className="pointer-events-none absolute -inset-1 rounded-2xl bg-[#64BAE8]/45 blur-md"
+                    />
+                  )}
                   {track.albumArt ? (
                     <img
                       src={track.albumArt}
                       alt={track.album}
                       referrerPolicy="no-referrer"
-                      className="w-13 h-13 object-cover rounded-2xl border-2 border-white shadow-sm"
+                      className="relative w-13 h-13 object-cover rounded-2xl border-2 border-white shadow-sm"
                     />
                   ) : (
-                    <div className="w-13 h-13 rounded-2xl bg-gradient-to-br from-[#D4F0FF] to-[#87CEEB]/70 text-[#1E6FA3] flex items-center justify-center border-2 border-white shadow-sm">
+                    <div className="relative w-13 h-13 rounded-2xl bg-gradient-to-br from-[#D4F0FF] to-[#87CEEB]/70 text-[#1E6FA3] flex items-center justify-center border-2 border-white shadow-sm">
                       <Music className="w-6 h-6" />
                     </div>
                   )}
@@ -308,11 +316,19 @@ export const CloudPlayerDock: React.FC<CloudPlayerDockProps> = ({
                         aria-label={isLiked ? 'Remove from liked tracks' : 'Like track'}
                         onClick={() => onToggleLike(track)}
                       >
-                        <Heart
-                          className={`w-4 h-4 transition-colors ${
-                            isLiked ? 'fill-[#2C92D5] text-[#2C92D5]' : 'text-[#4E6F8E]'
-                          }`}
-                        />
+                        <motion.span
+                          key={isLiked ? 'liked' : 'unliked'}
+                          initial={{ scale: 0.7 }}
+                          animate={{ scale: 1 }}
+                          transition={CLOUD_SPRING}
+                          className="inline-flex"
+                        >
+                          <Heart
+                            className={`w-4 h-4 transition-colors ${
+                              isLiked ? 'fill-[#2C92D5] text-[#2C92D5]' : 'text-[#4E6F8E]'
+                            }`}
+                          />
+                        </motion.span>
                       </CloudButton>
 
                       <CloudButton

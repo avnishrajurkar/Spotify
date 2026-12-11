@@ -46,8 +46,10 @@ interface NormalizedTrack {
   albumArt?: string;
   durationMs: number;
   previewUrl?: string | null;
+  streamUrl?: string | null;
   youtubeVideoId?: string;
   sourceTag?: string;
+  metadataSource?: string;
 }
 
 interface NormalizedPlaylist {
@@ -125,7 +127,8 @@ function normalizeSpotifyApiTrack(
     albumArt: t.album?.images?.[0]?.url || fallbackAlbumArt,
     durationMs: t.duration_ms ?? 180000,
     previewUrl: t.preview_url ?? null,
-    sourceTag: 'Spotify',
+    sourceTag: 'Spotify (Metadata)',
+    metadataSource: 'Spotify',
   };
 }
 
@@ -200,7 +203,8 @@ async function fetchSpotifyEmbedEntity(
       albumArt: coverUrl,
       durationMs: entity.duration ?? 180000,
       previewUrl: entity.audioPreview?.url ?? null,
-      sourceTag: 'Spotify',
+      sourceTag: 'Spotify (Metadata)',
+      metadataSource: 'Spotify',
     };
     return {
       id,
@@ -233,7 +237,8 @@ async function fetchSpotifyEmbedEntity(
       albumArt: coverUrl,
       durationMs: item.duration ?? 180000,
       previewUrl: item.audioPreview?.url ?? null,
-      sourceTag: 'Spotify',
+      sourceTag: 'Spotify (Metadata)',
+      metadataSource: 'Spotify',
     };
   });
 
@@ -269,11 +274,20 @@ async function spotifyApiGet<T>(
   const url = endpoint.startsWith('https://api.spotify.com/')
     ? endpoint
     : `https://api.spotify.com/v1${endpoint}`;
-  const resp = await fetch(url, {
+  let resp = await fetch(url, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
   });
+  if (resp.status === 429) {
+    const retrySec = Number(resp.headers.get('retry-after') || '1');
+    if (Number.isFinite(retrySec) && retrySec > 0 && retrySec <= 2) {
+      await new Promise((r) => setTimeout(r, retrySec * 1000));
+      resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+    }
+  }
   if (!resp.ok) return null;
   return (await resp.json()) as T;
 }
@@ -612,10 +626,215 @@ app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
   }
 });
 
+function parseSpotifyCredentialInput(rawInput: string): {
+  kind: 'token' | 'cookie' | 'unknown';
+  value: string;
+} {
+  const trimmed = rawInput.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!trimmed) return { kind: 'unknown', value: '' };
+
+  if (trimmed.startsWith('{') || trimmed.includes('"accessToken"') || trimmed.includes('"access_token"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        accessToken?: string;
+        access_token?: string;
+      };
+      const tok = (parsed.accessToken || parsed.access_token || '').trim();
+      if (tok) return { kind: 'token', value: tok };
+    } catch {
+      const jsonMatch = /"(?:accessToken|access_token)"\s*:\s*"([^"]+)"/.exec(trimmed);
+      if (jsonMatch?.[1]) return { kind: 'token', value: jsonMatch[1].trim() };
+    }
+  }
+
+  const spDcMatch = /(?:^|[;\s])sp_dc=([^;\s"']+)/i.exec(trimmed);
+  if (spDcMatch?.[1]) {
+    return { kind: 'cookie', value: spDcMatch[1].trim() };
+  }
+
+  const bearerCleaned = trimmed
+    .replace(/^authorization\s*:\s*/i, '')
+    .replace(/^bearer\s+/i, '')
+    .trim();
+
+  if (/^BQ[A-Za-z0-9._-]{20,}$/.test(bearerCleaned)) {
+    return { kind: 'token', value: bearerCleaned };
+  }
+
+  if (/^AQ[A-Za-z0-9._-]{20,}$/.test(bearerCleaned)) {
+    return { kind: 'cookie', value: bearerCleaned };
+  }
+
+  if (/^[A-Za-z0-9._-]{30,}$/.test(bearerCleaned)) {
+    return { kind: 'token', value: bearerCleaned };
+  }
+
+  return { kind: 'unknown', value: '' };
+}
+
+async function exchangeSpDcCookieForAccessToken(
+  spDc: string,
+): Promise<{ token: string | null; reason?: string }> {
+  const browserHeaders = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml,application/json',
+    'Accept-Language': 'en-US,en;q=0.9',
+    Cookie: `sp_dc=${spDc}`,
+  };
+
+  try {
+    const htmlResp = await fetch('https://open.spotify.com/', {
+      headers: browserHeaders,
+    });
+    if (htmlResp.ok) {
+      const html = await htmlResp.text();
+      const sessionMatch = html.match(
+        /<script id="session" type="application\/json">([\s\S]*?)<\/script>/,
+      );
+      if (sessionMatch?.[1]) {
+        const sessionJson = JSON.parse(sessionMatch[1]) as {
+          accessToken?: string;
+        };
+        if (sessionJson.accessToken) {
+          return { token: sessionJson.accessToken };
+        }
+      }
+      const inlineTokenMatch = /"accessToken"\s*:\s*"(BQ[A-Za-z0-9._-]+)"/.exec(html);
+      if (inlineTokenMatch?.[1]) {
+        return { token: inlineTokenMatch[1] };
+      }
+    }
+  } catch {
+    // Try transport endpoint next
+  }
+
+  try {
+    const tokResp = await fetch(
+      'https://open.spotify.com/get_access_token?reason=transport&productType=web_player',
+      { headers: browserHeaders },
+    );
+    if (tokResp.ok) {
+      const data = (await tokResp.json()) as {
+        accessToken?: string;
+        isAnonymous?: boolean;
+      };
+      if (data.accessToken && !data.isAnonymous) {
+        return { token: data.accessToken };
+      }
+    }
+  } catch {
+    // Blocked by Spotify TOTP protection
+  }
+
+  return {
+    token: null,
+    reason:
+      'Spotify now protects raw sp_dc cookie exchanges with a browser challenge. Copy your Spotify Access Token (starts with BQ... from DevTools Network -> Authorization: Bearer) and paste it here instead.',
+  };
+}
+
+app.post('/api/auth/token-login', async (req, res) => {
+  const reqHost =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host']
+      : undefined) || req.get('host');
+  if (!isAllowedRequestOrigin(req.headers.origin, reqHost)) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+
+  const rawCredential =
+    typeof req.body?.credential === 'string' ? req.body.credential : '';
+  if (!rawCredential.trim() || rawCredential.length > 8192) {
+    res.status(400).json({
+      error: 'Paste a Spotify Access Token (BQ...) or sp_dc cookie value.',
+    });
+    return;
+  }
+
+  const parsed = parseSpotifyCredentialInput(rawCredential);
+  if (parsed.kind === 'unknown' || !parsed.value) {
+    res.status(400).json({
+      error:
+        'Unrecognized format. Paste a Spotify Bearer/Access Token (starts with BQ...) or sp_dc=... cookie.',
+    });
+    return;
+  }
+
+  let accessToken = parsed.value;
+  if (parsed.kind === 'cookie') {
+    const exchanged = await exchangeSpDcCookieForAccessToken(parsed.value);
+    if (!exchanged.token) {
+      res.status(400).json({ error: exchanged.reason });
+      return;
+    }
+    accessToken = exchanged.token;
+  }
+
+  try {
+    const meResp = await fetch('https://api.spotify.com/v1/me', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!meResp.ok) {
+      if (meResp.status === 429) {
+        const retryAfter = meResp.headers.get('retry-after');
+        const waitHint = retryAfter ? ` (~${retryAfter}s)` : '';
+        res.status(429).json({
+          error: `Spotify temporarily rate-limited the cloud server${waitHint} (HTTP 429). Paste a Bearer BQ... token (verified directly in your browser) or wait a moment and try again.`,
+        });
+        return;
+      }
+      const detail =
+        meResp.status === 401
+          ? 'This Spotify token has expired or is invalid. Grab a fresh token from open.spotify.com.'
+          : meResp.status === 403
+            ? 'Spotify returned 403 Forbidden for this token. Use a fresh web-player Authorization Bearer token from open.spotify.com.'
+            : `Spotify rejected this token (HTTP ${meResp.status}).`;
+      res.status(401).json({ error: detail });
+      return;
+    }
+
+    const me = (await meResp.json()) as {
+      id?: string;
+      display_name?: string;
+      email?: string;
+      product?: string;
+      images?: Array<{ url?: string }>;
+    };
+
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    saveSpotifySession(sessionId, {
+      accessToken,
+      expiresInSec: 3600,
+    });
+
+    res.cookie(SESSION_COOKIE_NAME, sessionId, {
+      ...BASE_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+
+    res.json({
+      ok: true,
+      profile: {
+        id: me.id,
+        displayName: me.display_name || 'Spotify Listener',
+        email: me.email,
+        product: me.product || 'open',
+        avatarUrl: me.images?.[0]?.url,
+        connected: true,
+      },
+    });
+  } catch {
+    res.status(502).json({
+      error: 'Network error while verifying token with Spotify.',
+    });
+  }
+});
+
 app.get('/api/auth/status', async (req, res) => {
-  const configured = Boolean(
-    process.env['SPOTIFY_CLIENT_ID'] && process.env['SPOTIFY_CLIENT_SECRET'],
-  );
+  const configured = true;
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const token = await getValidSpotifyAccessToken(sid);
   if (!token) {
@@ -631,8 +850,8 @@ app.get('/api/auth/status', async (req, res) => {
     if (!meResp.ok) {
       const errBody = await meResp.text().catch(() => '');
       const authError =
-        meResp.status === 403
-          ? 'Spotify returned 403 Forbidden: in Spotify Developer Dashboard > Settings > User Management, add your Spotify email address to the allowlist.'
+        meResp.status === 401
+          ? 'Spotify session token expired. Paste a fresh Spotify token to sign back in.'
           : `Spotify profile lookup failed (HTTP ${meResp.status}${errBody ? `: ${errBody.slice(0, 100)}` : ''}).`;
       res.json({ connected: false, configured, profile: null, authError });
       return;
@@ -670,7 +889,11 @@ app.get('/api/auth/status', async (req, res) => {
 });
 
 app.post('/api/auth/logout', (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  const reqHost =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host']
+      : undefined) || req.get('host');
+  if (!isAllowedRequestOrigin(req.headers.origin, reqHost)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
@@ -690,47 +913,67 @@ app.get('/api/spotify/feed', async (req, res) => {
   }
 
   try {
-    const [playlistsRaw, savedTracksRaw, recentRaw, topTracksRaw, topArtistsRaw, categoriesRaw] =
-      await Promise.all([
-        spotifyApiGet<{
-          items?: Array<{
+    const [
+      playlistsRaw,
+      savedAlbumsRaw,
+      savedTracksRaw,
+      recentRaw,
+      topTracksRaw,
+      topArtistsRaw,
+      categoriesRaw,
+    ] = await Promise.all([
+      spotifyApiGet<{
+        items?: Array<{
+          id?: string;
+          uri?: string;
+          name?: string;
+          description?: string;
+          images?: Array<{ url?: string }>;
+          tracks?: { total?: number };
+          owner?: { display_name?: string };
+        }>;
+      }>(token, '/me/playlists?limit=24'),
+      spotifyApiGet<{
+        items?: Array<{
+          album?: {
             id?: string;
             uri?: string;
             name?: string;
-            description?: string;
+            total_tracks?: number;
             images?: Array<{ url?: string }>;
-            tracks?: { total?: number };
-            owner?: { display_name?: string };
-          }>;
-        }>(token, '/me/playlists?limit=24'),
-        spotifyApiGet<{
-          items?: Array<{ track?: RawSpotifyTrack }>;
-        }>(token, '/me/tracks?limit=25'),
-        spotifyApiGet<{
-          items?: Array<{ track?: RawSpotifyTrack }>;
-        }>(token, '/me/player/recently-played?limit=20'),
-        spotifyApiGet<{
-          items?: RawSpotifyTrack[];
-        }>(token, '/me/top/tracks?limit=20&time_range=short_term'),
-        spotifyApiGet<{
+            artists?: Array<{ name?: string }>;
+            tracks?: { items?: RawSpotifyTrack[] };
+          };
+        }>;
+      }>(token, '/me/albums?limit=16'),
+      spotifyApiGet<{
+        items?: Array<{ track?: RawSpotifyTrack }>;
+      }>(token, '/me/tracks?limit=25'),
+      spotifyApiGet<{
+        items?: Array<{ track?: RawSpotifyTrack }>;
+      }>(token, '/me/player/recently-played?limit=20'),
+      spotifyApiGet<{
+        items?: RawSpotifyTrack[];
+      }>(token, '/me/top/tracks?limit=20&time_range=short_term'),
+      spotifyApiGet<{
+        items?: Array<{
+          id?: string;
+          name?: string;
+          genres?: string[];
+          followers?: { total?: number };
+          images?: Array<{ url?: string }>;
+        }>;
+      }>(token, '/me/top/artists?limit=12&time_range=medium_term'),
+      spotifyApiGet<{
+        categories?: {
           items?: Array<{
             id?: string;
             name?: string;
-            genres?: string[];
-            followers?: { total?: number };
-            images?: Array<{ url?: string }>;
+            icons?: Array<{ url?: string }>;
           }>;
-        }>(token, '/me/top/artists?limit=12&time_range=medium_term'),
-        spotifyApiGet<{
-          categories?: {
-            items?: Array<{
-              id?: string;
-              name?: string;
-              icons?: Array<{ url?: string }>;
-            }>;
-          };
-        }>(token, '/browse/categories?limit=12'),
-      ]);
+        };
+      }>(token, '/browse/categories?limit=12'),
+    ]);
 
     const userPlaylists: NormalizedPlaylist[] = (playlistsRaw?.items ?? [])
       .filter((p) => Boolean(p.id && p.name))
@@ -744,6 +987,27 @@ app.get('/api/spotify/feed', async (req, res) => {
         ownerName: p.owner?.display_name || 'You',
         tracks: [],
       }));
+
+    const savedAlbums: NormalizedPlaylist[] = (savedAlbumsRaw?.items ?? [])
+      .filter((entry) => Boolean(entry.album?.id && entry.album?.name))
+      .map((entry) => {
+        const alb = entry.album!;
+        const albumArt = alb.images?.[0]?.url;
+        const albumName = alb.name!;
+        const albumTracks = (alb.tracks?.items ?? [])
+          .map((t) => normalizeSpotifyApiTrack(t, albumName, albumArt))
+          .filter((t): t is NormalizedTrack => Boolean(t));
+        return {
+          id: alb.id!,
+          uri: alb.uri || `spotify:album:${alb.id}`,
+          name: albumName,
+          description: alb.artists?.map((a) => a.name).filter(Boolean).join(', ') || 'Album',
+          imageUrl: albumArt,
+          trackCount: alb.total_tracks ?? albumTracks.length,
+          ownerName: alb.artists?.[0]?.name || 'Album',
+          tracks: albumTracks,
+        };
+      });
 
     const likedTracks = (savedTracksRaw?.items ?? [])
       .map((i) => normalizeSpotifyApiTrack(i.track))
@@ -777,6 +1041,7 @@ app.get('/api/spotify/feed', async (req, res) => {
 
     res.json({
       userPlaylists,
+      savedAlbums,
       likedTracks,
       recentTracks,
       topTracks,
@@ -888,7 +1153,11 @@ app.get('/api/spotify/artist/:id', async (req, res) => {
 });
 
 app.post('/api/spotify/library/toggle', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  const reqHost =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host']
+      : undefined) || req.get('host');
+  if (!isAllowedRequestOrigin(req.headers.origin, reqHost)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
@@ -917,7 +1186,11 @@ app.post('/api/spotify/library/toggle', async (req, res) => {
 });
 
 app.post('/api/spotify/playlists/create', async (req, res) => {
-  if (!isAllowedRequestOrigin(req.headers.origin)) {
+  const reqHost =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host']
+      : undefined) || req.get('host');
+  if (!isAllowedRequestOrigin(req.headers.origin, reqHost)) {
     res.status(403).json({ error: 'Forbidden origin' });
     return;
   }
@@ -1152,7 +1425,7 @@ async function searchYouTubeCreatorTracks(
           durationMs,
           previewUrl: null,
           youtubeVideoId: v.videoId,
-          sourceTag: 'Creator / Edit',
+          sourceTag: 'YouTube',
         });
 
         if (results.length >= limit) break;
@@ -1176,7 +1449,9 @@ async function searchItunesOfficialTracks(
       entity: 'song',
       limit: String(limit),
     });
-    const resp = await fetch(`https://itunes.apple.com/search?${params.toString()}`);
+    const resp = await fetch(`https://itunes.apple.com/search?${params.toString()}`, {
+      signal: AbortSignal.timeout(2800),
+    });
     if (!resp.ok) return [];
 
     const data = (await resp.json()) as {
@@ -1202,7 +1477,143 @@ async function searchItunesOfficialTracks(
         albumArt: item.artworkUrl100?.replace('100x100bb', '400x400bb'),
         durationMs: item.trackTimeMillis ?? 180000,
         previewUrl: item.previewUrl ?? null,
-        sourceTag: 'Official',
+        sourceTag: 'Apple iTunes (30s)',
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchJioSaavnServerTracks(
+  q: string,
+  limit = 10,
+): Promise<NormalizedTrack[]> {
+  try {
+    const params = new URLSearchParams({
+      query: q.slice(0, 120),
+      limit: String(limit),
+    });
+    const resp = await fetch(
+      `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?${params.toString()}`,
+      { signal: AbortSignal.timeout(2800) },
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      data?: {
+        results?: Array<{
+          id?: string;
+          name?: string;
+          duration?: string | number;
+          primaryArtists?: string;
+          album?: { name?: string };
+          image?: Array<{ link?: string }>;
+          downloadUrl?: Array<{ quality?: string; link?: string }>;
+        }>;
+      };
+    };
+
+    return (data.data?.results ?? [])
+      .filter((item) => Boolean(item.id && item.name && item.downloadUrl?.length))
+      .map((item) => {
+        const downloads = item.downloadUrl ?? [];
+        const bestStream =
+          downloads.find((d) => d.quality === '320kbps')?.link ||
+          downloads[downloads.length - 1]?.link ||
+          null;
+        const images = item.image ?? [];
+        const bestImg = images[images.length - 1]?.link || images[0]?.link;
+        const durSec = Number(item.duration || 180);
+        const artistList = item.primaryArtists
+          ? item.primaryArtists.split(',').map((a) => a.trim()).filter(Boolean)
+          : ['Artist'];
+
+        return {
+          id: `saavn_${item.id}`,
+          uri: `nimbus:saavn:${item.id}`,
+          name: (item.name || 'Untitled').replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
+          artists: artistList,
+          album: item.album?.name || 'Single',
+          albumArt: bestImg,
+          durationMs: (Number.isFinite(durSec) && durSec > 0 ? durSec : 180) * 1000,
+          streamUrl: bestStream,
+          previewUrl: null,
+          sourceTag: 'JioSaavn 320k',
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function searchDeezerServerPlaylists(
+  q: string,
+  limit = 8,
+): Promise<NormalizedPlaylist[]> {
+  try {
+    const resp = await fetch(
+      `https://api.deezer.com/search/playlist?q=${encodeURIComponent(q.slice(0, 120))}&limit=${limit}`,
+      { signal: AbortSignal.timeout(2600) },
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      data?: Array<{
+        id?: number;
+        title?: string;
+        nb_tracks?: number;
+        picture_big?: string;
+        picture_medium?: string;
+        user?: { name?: string };
+      }>;
+    };
+    return (data.data ?? [])
+      .filter((pl) => Boolean(pl.id && pl.title && (pl.nb_tracks ?? 0) > 0))
+      .map((pl) => ({
+        id: `deezer_pl_${pl.id}`,
+        uri: `nimbus:deezer:playlist:${pl.id}`,
+        name: pl.title || 'Playlist',
+        description: `Deezer Playlist · ${pl.user?.name || 'Deezer'}`,
+        imageUrl: pl.picture_big || pl.picture_medium,
+        trackCount: pl.nb_tracks ?? 0,
+        ownerName: `Deezer · ${pl.user?.name || 'Community'}`,
+        tracks: [],
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function searchAudiusServerPlaylists(
+  q: string,
+  limit = 6,
+): Promise<NormalizedPlaylist[]> {
+  try {
+    const resp = await fetch(
+      `https://discoveryprovider.audius.co/v1/playlists/search?query=${encodeURIComponent(q.slice(0, 120))}&app_name=Nimbus`,
+      { signal: AbortSignal.timeout(2600) },
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      data?: Array<{
+        id?: string;
+        playlist_name?: string;
+        description?: string;
+        artwork?: { '480x480'?: string; '150x150'?: string };
+        user?: { name?: string };
+        playlist_contents?: Array<unknown>;
+      }>;
+    };
+    return (data.data ?? [])
+      .filter((pl) => Boolean(pl.id && pl.playlist_name))
+      .slice(0, limit)
+      .map((pl) => ({
+        id: `audius_pl_${pl.id}`,
+        uri: `nimbus:audius:playlist:${pl.id}`,
+        name: pl.playlist_name || 'Playlist',
+        description: pl.description || `Audius Playlist`,
+        imageUrl: pl.artwork?.['480x480'] || pl.artwork?.['150x150'],
+        trackCount: pl.playlist_contents?.length ?? 0,
+        ownerName: `Audius · ${pl.user?.name || 'Creator'}`,
+        tracks: [],
       }));
   } catch {
     return [];
@@ -1210,7 +1621,7 @@ async function searchItunesOfficialTracks(
 }
 
 app.get('/api/music/search', async (req, res) => {
-  const q = typeof req.query['q'] === 'string' ? req.query['q'].trim() : '';
+  const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().slice(0, 140) : '';
   const rawScope = typeof req.query['scope'] === 'string' ? req.query['scope'] : 'all';
   const scope =
     rawScope === 'creators' || rawScope === 'official' ? rawScope : 'all';
@@ -1221,9 +1632,65 @@ app.get('/api/music/search', async (req, res) => {
   }
 
   try {
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const token = await getValidSpotifyAccessToken(sid);
+
+    const spotifySearchPromise = token
+      ? spotifyApiGet<{
+          tracks?: { items?: RawSpotifyTrack[] };
+          playlists?: {
+            items?: Array<{
+              id?: string;
+              uri?: string;
+              name?: string;
+              description?: string;
+              images?: Array<{ url?: string }>;
+              owner?: { display_name?: string };
+              tracks?: { total?: number };
+            } | null>;
+          };
+        }>(token, `/search?q=${encodeURIComponent(q)}&type=track,playlist&limit=10`)
+      : Promise.resolve(null);
+
+    const playlistsPromise = Promise.all([
+      spotifySearchPromise,
+      searchDeezerServerPlaylists(q, 8),
+      searchAudiusServerPlaylists(q, 6),
+    ]).then(([spData, dzPls, auPls]) => {
+      const spPls: NormalizedPlaylist[] = (spData?.playlists?.items ?? [])
+        .filter((pl): pl is NonNullable<typeof pl> => Boolean(pl && pl.id && pl.name))
+        .map((pl) => ({
+          id: pl.id!,
+          uri: pl.uri || `spotify:playlist:${pl.id}`,
+          name: pl.name!,
+          description: pl.description || 'Spotify Playlist',
+          imageUrl: pl.images?.[0]?.url,
+          trackCount: pl.tracks?.total ?? 0,
+          ownerName: `Spotify · ${pl.owner?.display_name || 'Spotify'}`,
+          tracks: [],
+        }));
+
+      const seen = new Set<string>();
+      const out: NormalizedPlaylist[] = [];
+      for (const pl of [...spPls, ...dzPls, ...auPls]) {
+        if (seen.has(pl.id)) continue;
+        seen.add(pl.id);
+        out.push(pl);
+      }
+      return out.slice(0, 16);
+    });
+
     if (scope === 'official') {
-      const officialTracks = await searchItunesOfficialTracks(q, 24);
-      res.json({ tracks: officialTracks });
+      const [spData, jioTracks, itunesTracks, playlists] = await Promise.all([
+        spotifySearchPromise,
+        searchJioSaavnServerTracks(q, 12),
+        searchItunesOfficialTracks(q, 14),
+        playlistsPromise,
+      ]);
+      const spTracks = (spData?.tracks?.items ?? [])
+        .map((t) => normalizeSpotifyApiTrack(t))
+        .filter((t): t is NormalizedTrack => Boolean(t));
+      res.json({ tracks: [...spTracks, ...jioTracks, ...itunesTracks].slice(0, 28), playlists });
       return;
     }
 
@@ -1232,9 +1699,10 @@ app.get('/api/music/search', async (req, res) => {
         q,
       );
       const creatorQuery = hasModifier ? q : `${q} cover OR remix OR edit`;
-      const [directMatches, modifiedMatches] = await Promise.all([
+      const [directMatches, modifiedMatches, playlists] = await Promise.all([
         searchYouTubeCreatorTracks(q, 14),
         hasModifier ? Promise.resolve([]) : searchYouTubeCreatorTracks(creatorQuery, 12),
+        playlistsPromise,
       ]);
 
       const merged: NormalizedTrack[] = [];
@@ -1244,26 +1712,176 @@ app.get('/api/music/search', async (req, res) => {
         seen.add(t.id);
         merged.push(t);
       }
-      res.json({ tracks: merged.slice(0, 28) });
+      res.json({ tracks: merged.slice(0, 28), playlists });
       return;
     }
 
-    const [ytTracks, itunesTracks] = await Promise.all([
-      searchYouTubeCreatorTracks(q, 18),
-      searchItunesOfficialTracks(q, 12),
+    const [spData, jioTracks, ytTracks, itunesTracks, playlists] = await Promise.all([
+      spotifySearchPromise,
+      searchJioSaavnServerTracks(q, 8),
+      searchYouTubeCreatorTracks(q, 16),
+      searchItunesOfficialTracks(q, 10),
+      playlistsPromise,
     ]);
 
+    const spTracks = (spData?.tracks?.items ?? [])
+      .map((t) => normalizeSpotifyApiTrack(t))
+      .filter((t): t is NormalizedTrack => Boolean(t));
+
     const combined: NormalizedTrack[] = [];
-    const maxLen = Math.max(ytTracks.length, itunesTracks.length);
+    const seen = new Set<string>();
+    const maxLen = Math.max(
+      spTracks.length,
+      jioTracks.length,
+      ytTracks.length,
+      itunesTracks.length,
+    );
     for (let i = 0; i < maxLen; i++) {
-      if (i < 2 && itunesTracks[i]) combined.push(itunesTracks[i]);
-      if (ytTracks[i]) combined.push(ytTracks[i]);
-      if (i >= 2 && itunesTracks[i]) combined.push(itunesTracks[i]);
+      for (const candidate of [spTracks[i], jioTracks[i], ytTracks[i], itunesTracks[i]]) {
+        if (candidate && !seen.has(candidate.id)) {
+          seen.add(candidate.id);
+          combined.push(candidate);
+        }
+      }
     }
 
-    res.json({ tracks: combined.slice(0, 30) });
+    res.json({ tracks: combined.slice(0, 30), playlists });
   } catch {
-    res.status(500).json({ error: 'Failed to search songs' });
+    res.status(500).json({ error: 'Failed to search songs and playlists' });
+  }
+});
+
+app.get('/api/music/external-playlist', async (req, res) => {
+  const source = typeof req.query['source'] === 'string' ? req.query['source'] : '';
+  const id = typeof req.query['id'] === 'string' ? req.query['id'].trim() : '';
+
+  if (!['deezer', 'audius'].includes(source) || !/^[A-Za-z0-9_-]{2,40}$/.test(id)) {
+    res.status(400).json({ error: 'Invalid external playlist request' });
+    return;
+  }
+
+  try {
+    if (source === 'deezer') {
+      const resp = await fetch(`https://api.deezer.com/playlist/${encodeURIComponent(id)}`, {
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!resp.ok) {
+        res.status(404).json({ error: 'Deezer playlist unavailable' });
+        return;
+      }
+      const pl = (await resp.json()) as {
+        id?: number;
+        title?: string;
+        description?: string;
+        picture_big?: string;
+        picture_medium?: string;
+        nb_tracks?: number;
+        creator?: { name?: string };
+        tracks?: {
+          data?: Array<{
+            id?: number;
+            title?: string;
+            duration?: number;
+            preview?: string;
+            artist?: { name?: string };
+            album?: { title?: string; cover_big?: string; cover_medium?: string };
+          }>;
+        };
+      };
+
+      const tracks: NormalizedTrack[] = (pl.tracks?.data ?? [])
+        .filter((t) => Boolean(t.id && t.title))
+        .map((t) => ({
+          id: `dz_${t.id}`,
+          uri: `nimbus:deezer:track:${t.id}`,
+          name: t.title || 'Track',
+          artists: [t.artist?.name || 'Artist'],
+          album: t.album?.title || pl.title || 'Playlist',
+          albumArt: t.album?.cover_big || t.album?.cover_medium || pl.picture_big,
+          durationMs: (t.duration || 180) * 1000,
+          previewUrl: t.preview || null,
+          sourceTag: 'Deezer (Metadata)',
+          metadataSource: 'Deezer',
+        }));
+
+      res.json({
+        playlist: {
+          id: `deezer_pl_${id}`,
+          uri: `nimbus:deezer:playlist:${id}`,
+          name: pl.title || 'Deezer Playlist',
+          description: pl.description || `Deezer Playlist · ${tracks.length} songs`,
+          imageUrl: pl.picture_big || pl.picture_medium,
+          trackCount: pl.nb_tracks ?? tracks.length,
+          ownerName: `Deezer · ${pl.creator?.name || 'Community'}`,
+          tracks,
+        },
+      });
+      return;
+    }
+
+    const [metaResp, tracksResp] = await Promise.all([
+      fetch(
+        `https://discoveryprovider.audius.co/v1/playlists/${encodeURIComponent(id)}?app_name=Nimbus`,
+        { signal: AbortSignal.timeout(4000) },
+      ),
+      fetch(
+        `https://discoveryprovider.audius.co/v1/playlists/${encodeURIComponent(id)}/tracks?app_name=Nimbus`,
+        { signal: AbortSignal.timeout(4000) },
+      ),
+    ]);
+    const metaJson = metaResp.ok
+      ? ((await metaResp.json()) as {
+          data?: Array<{
+            playlist_name?: string;
+            description?: string;
+            artwork?: { '480x480'?: string };
+            user?: { name?: string };
+          }>;
+        })
+      : { data: [] };
+    const trJson = tracksResp.ok
+      ? ((await tracksResp.json()) as {
+          data?: Array<{
+            id?: string;
+            title?: string;
+            duration?: number;
+            genre?: string;
+            user?: { name?: string };
+            artwork?: { '480x480'?: string; '150x150'?: string };
+          }>;
+        })
+      : { data: [] };
+
+    const meta = metaJson.data?.[0];
+    const tracks: NormalizedTrack[] = (trJson.data ?? [])
+      .filter((t) => Boolean(t.id && t.title))
+      .map((t) => ({
+        id: `audius_${t.id}`,
+        uri: `nimbus:audius:${t.id}`,
+        name: t.title || 'Track',
+        artists: [t.user?.name || 'Creator'],
+        album: t.genre || meta?.playlist_name || 'Audius',
+        albumArt: t.artwork?.['480x480'] || t.artwork?.['150x150'] || meta?.artwork?.['480x480'],
+        durationMs: (t.duration ?? 180) * 1000,
+        streamUrl: `https://discoveryprovider.audius.co/v1/tracks/${encodeURIComponent(t.id!)}/stream?app_name=Nimbus`,
+        previewUrl: null,
+        sourceTag: 'Audius',
+      }));
+
+    res.json({
+      playlist: {
+        id: `audius_pl_${id}`,
+        uri: `nimbus:audius:playlist:${id}`,
+        name: meta?.playlist_name || 'Audius Playlist',
+        description: meta?.description || `Audius Playlist · ${tracks.length} songs`,
+        imageUrl: meta?.artwork?.['480x480'] || tracks[0]?.albumArt,
+        trackCount: tracks.length,
+        ownerName: `Audius · ${meta?.user?.name || 'Creator'}`,
+        tracks,
+      },
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to load external playlist tracks' });
   }
 });
 
@@ -1310,11 +1928,31 @@ function isServerTrackMatch(
   return artistWords.some((w) => cAll.includes(w));
 }
 
+const serverStreamResolveCache = new Map<
+  string,
+  {
+    expiresAt: number;
+    payload: {
+      videoIds: string[];
+      streamUrl: string | null;
+      previewUrl: string | null;
+      albumArt: string | null;
+    };
+  }
+>();
+
 app.get('/api/music/full-stream', async (req, res) => {
   const title = typeof req.query['title'] === 'string' ? req.query['title'].trim() : '';
   const artist = typeof req.query['artist'] === 'string' ? req.query['artist'].trim() : '';
   if (!title) {
     res.status(400).json({ error: 'Title is required' });
+    return;
+  }
+
+  const cacheKey = `${title.toLowerCase()}::${artist.toLowerCase()}`;
+  const cached = serverStreamResolveCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.json(cached.payload);
     return;
   }
 
@@ -1331,6 +1969,7 @@ app.get('/api/music/full-stream', async (req, res) => {
         const ytResp = await fetch(
           `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`,
           {
+            signal: AbortSignal.timeout(2200),
             headers: {
               'User-Agent':
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -1358,6 +1997,7 @@ app.get('/api/music/full-stream', async (req, res) => {
         const jioParams = new URLSearchParams({ query: cleanQuery, limit: '4' });
         const jioResp = await fetch(
           `https://jiosaavn-api-privatecvc2.vercel.app/search/songs?${jioParams.toString()}`,
+          { signal: AbortSignal.timeout(2200) },
         );
         if (jioResp.ok) {
           const jioData = (await jioResp.json()) as {
@@ -1396,6 +2036,7 @@ app.get('/api/music/full-stream', async (req, res) => {
         });
         const itunesResp = await fetch(
           `https://itunes.apple.com/search?${params.toString()}`,
+          { signal: AbortSignal.timeout(2200) },
         );
         if (itunesResp.ok) {
           const itData = (await itunesResp.json()) as {
@@ -1412,7 +2053,19 @@ app.get('/api/music/full-stream', async (req, res) => {
     })(),
   ]);
 
-  res.json({ videoIds, streamUrl, previewUrl, albumArt });
+  const payload = { videoIds, streamUrl, previewUrl, albumArt };
+  if (videoIds.length > 0 || streamUrl || previewUrl) {
+    if (serverStreamResolveCache.size > 400) {
+      const oldestKey = serverStreamResolveCache.keys().next().value;
+      if (oldestKey) serverStreamResolveCache.delete(oldestKey);
+    }
+    serverStreamResolveCache.set(cacheKey, {
+      expiresAt: Date.now() + 30 * 60 * 1000,
+      payload,
+    });
+  }
+
+  res.json(payload);
 });
 
 app.get('/api/music/lyrics', async (req, res) => {

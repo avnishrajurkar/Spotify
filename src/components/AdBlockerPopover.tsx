@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { Shield, ShieldCheck, SkipForward, X, Zap } from 'lucide-react';
 import type { AdBlockEvent, AdBlockerMode } from '../types/nimbus';
@@ -42,7 +43,7 @@ export const AdBlockerPopover: React.FC<AdBlockerPopoverProps> = ({
 
   const visibleEvents = recentEvents.slice(0, 5);
 
-  return (
+  const popoverContent = (
     <AnimatePresence>
       {open && (
         <motion.div
@@ -53,7 +54,7 @@ export const AdBlockerPopover: React.FC<AdBlockerPopoverProps> = ({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.16 }}
-          className="fixed inset-0 z-50 flex items-start justify-center sm:justify-end p-4 sm:pt-20 sm:pr-8 bg-[#5BB4E6]/30 backdrop-blur-sm"
+          className="fixed inset-0 z-[110] flex items-start justify-center sm:justify-end p-4 sm:pt-20 sm:pr-8 bg-[#5BB4E6]/32 backdrop-blur-sm"
           onClick={onClose}
         >
           <motion.div
@@ -235,4 +236,7 @@ export const AdBlockerPopover: React.FC<AdBlockerPopoverProps> = ({
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === 'undefined') return null;
+  return createPortal(popoverContent, document.body);
 };

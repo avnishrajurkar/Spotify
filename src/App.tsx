@@ -10,6 +10,7 @@ import {
   Link2,
   Mic2,
   Music,
+  Pin,
   Plus,
   Search,
   Shield,
@@ -48,6 +49,7 @@ import { SearchPage } from './pages/SearchPage';
 import { StudioPage } from './pages/StudioPage';
 import {
   createSpotifyUserPlaylist,
+  fetchExternalPlaylistById,
   fetchFeaturedPlaylists,
   fetchSpotifyArtistDetails,
   fetchSpotifyPlaylistById,
@@ -55,9 +57,10 @@ import {
   fetchTrackLyrics,
   getAuthStatus,
   importPublicSpotifyLink,
-  searchCatalogTracks,
+  searchCatalog,
   toggleSpotifyTrackLike,
 } from './services/nimbusMusicClient';
+import { resolveTimeAroma } from './utils/timeAroma';
 import {
   appendListeningHistory,
   clearCustomBackgroundBlob,
@@ -67,12 +70,14 @@ import {
   loadCustomPlaylists,
   loadLikedTracks,
   loadListeningHistory,
+  loadPinnedPlaylistIds,
   loadPreferences,
   loadSavedLinkPlaylists,
   saveAccountProfile,
   saveCustomBackgroundBlob,
   saveCustomPlaylists,
   saveLikedTracks,
+  savePinnedPlaylistIds,
   savePreferences,
   saveSavedLinkPlaylists,
 } from './storage/nimbusPersistence';
@@ -96,7 +101,13 @@ import type {
   ThemeId,
 } from './types/nimbus';
 
-type PlaylistSourceKind = 'featured' | 'imported' | 'custom' | 'starter' | 'spotify';
+type PlaylistSourceKind =
+  | 'featured'
+  | 'imported'
+  | 'custom'
+  | 'starter'
+  | 'spotify'
+  | 'external';
 
 type AppRoute =
   | { page: 'home' }
@@ -147,7 +158,11 @@ export default function App() {
   const [spotifyPlaylistCache, setSpotifyPlaylistCache] = useState<
     Record<string, SpotifyPlaylist>
   >({});
+  const [externalPlaylistCache, setExternalPlaylistCache] = useState<
+    Record<string, SpotifyPlaylist>
+  >({});
   const [loadingPlaylistId, setLoadingPlaylistId] = useState<string | null>(null);
+  const [aromaClockTick, setAromaClockTick] = useState(() => Date.now());
 
   const [artistViewState, setArtistViewState] = useState<{
     artist: SpotifyArtist | null;
@@ -167,6 +182,9 @@ export default function App() {
   );
   const [customPlaylists, setCustomPlaylists] = useState<CustomPlaylist[]>(() =>
     loadCustomPlaylists(),
+  );
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
+    loadPinnedPlaylistIds(),
   );
 
   // Featured public Spotify playlists
@@ -218,6 +236,9 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('all');
   const [searchResults, setSearchResults] = useState<SpotifyTrack[]>(SKY_STARTER_TRACKS);
+  const [searchPlaylistResults, setSearchPlaylistResults] = useState<SpotifyPlaylist[]>(
+    SKY_STARTER_PLAYLISTS,
+  );
   const [searchLoading, setSearchLoading] = useState(false);
 
   // Custom IndexedDB background state
@@ -253,7 +274,9 @@ export default function App() {
     volume,
     playbackRate,
     sourceMode,
+    streamProvider,
     playTrack: startAudioForTrack,
+    prefetchTracks,
     togglePlay,
     seek,
     setVolume,
@@ -300,34 +323,30 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [sleepTimer]);
 
-  // Keyboard shortcuts: '/' focuses search, Space toggles play/pause
+  // Initial shortcut registration moved below track handlers (see keyboard shortcut effect)
+
+  // Update local clock once per minute so Auto time-of-day sky aroma shifts smoothly
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isInput =
-        target?.tagName === 'INPUT' ||
-        target?.tagName === 'TEXTAREA' ||
-        target?.isContentEditable;
-      if (isInput) return;
+    const timer = window.setInterval(() => setAromaClockTick(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
-      if (e.key === '/') {
-        e.preventDefault();
-        topSearchInputRef.current?.focus();
-      } else if (e.code === 'Space' && currentTrack) {
-        e.preventDefault();
-        void togglePlay();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentTrack, togglePlay]);
+  const activeTimeAroma = useMemo(
+    () =>
+      resolveTimeAroma(
+        preferences.ambient.timeAroma ?? 'auto',
+        new Date(aromaClockTick),
+      ),
+    [preferences.ambient.timeAroma, aromaClockTick],
+  );
 
-  // Apply theme & blur CSS tokens
+  // Apply theme, time-of-day aroma, & blur CSS tokens
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', preferences.theme);
+    document.documentElement.setAttribute('data-time-aroma', activeTimeAroma);
     const blurPx = Math.max(6, Math.min(28, 12 + preferences.ambient.backdropBlur * 4));
     document.documentElement.style.setProperty('--nimbus-blur', `${blurPx}px`);
-  }, [preferences.theme, preferences.ambient.backdropBlur]);
+  }, [preferences.theme, activeTimeAroma, preferences.ambient.backdropBlur]);
 
   useEffect(() => {
     savePreferences(preferences);
@@ -461,14 +480,45 @@ export default function App() {
     [spotifyPlaylistCache],
   );
 
+  // Hydrate external (Deezer / Audius) playlist tracks when opened from Search
+  const hydrateExternalPlaylist = useCallback(
+    async (playlistId: string): Promise<SpotifyPlaylist | null> => {
+      if (externalPlaylistCache[playlistId]?.tracks?.length) {
+        return externalPlaylistCache[playlistId];
+      }
+      setLoadingPlaylistId(playlistId);
+      try {
+        const playlist = await fetchExternalPlaylistById(playlistId);
+        if (playlist) {
+          setExternalPlaylistCache((prev) => ({
+            ...prev,
+            [playlistId]: playlist,
+          }));
+          return playlist;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        setLoadingPlaylistId((curr) => (curr === playlistId ? null : curr));
+      }
+    },
+    [externalPlaylistCache],
+  );
+
   useEffect(() => {
     if (
       currentRoute.page === 'playlist' &&
       currentRoute.source === 'spotify'
     ) {
       void hydrateSpotifyPlaylist(currentRoute.playlistId);
+    } else if (
+      currentRoute.page === 'playlist' &&
+      currentRoute.source === 'external'
+    ) {
+      void hydrateExternalPlaylist(currentRoute.playlistId);
     }
-  }, [currentRoute, hydrateSpotifyPlaylist]);
+  }, [currentRoute, hydrateSpotifyPlaylist, hydrateExternalPlaylist]);
 
   // Hydrate artist page when navigating to artist view
   useEffect(() => {
@@ -505,25 +555,78 @@ export default function App() {
     };
   }, [currentRoute]);
 
-  // Live song search (Official + Creator Covers/Edits/Remixes)
+  // Live song & playlist search (Spotify + Deezer + Audius + Creators)
   useEffect(() => {
     if (currentRoute.page !== 'search') return;
     const q = searchQuery.trim();
     if (!q) {
       setSearchResults(SKY_STARTER_TRACKS);
+      setSearchPlaylistResults(featuredPlaylists.slice(0, 8));
       return;
     }
+
+    const lowerQ = q.toLowerCase();
+    const localPlaylistMatches: SpotifyPlaylist[] = [];
+    const seenLocalIds = new Set<string>();
+    const considerLocalPlaylist = (pl: SpotifyPlaylist) => {
+      if (seenLocalIds.has(pl.id)) return;
+      if (
+        pl.name.toLowerCase().includes(lowerQ) ||
+        (pl.ownerName && pl.ownerName.toLowerCase().includes(lowerQ)) ||
+        (pl.description && pl.description.toLowerCase().includes(lowerQ))
+      ) {
+        seenLocalIds.add(pl.id);
+        localPlaylistMatches.push(pl);
+      }
+    };
+
+    for (const pl of spotifyFeed?.userPlaylists ?? []) considerLocalPlaylist(pl);
+    for (const item of savedLinks) {
+      considerLocalPlaylist({
+        id: item.id,
+        uri: `spotify:${item.spotifyType}:${item.spotifyId}`,
+        name: item.title,
+        imageUrl: item.imageUrl,
+        trackCount: item.tracks?.length ?? 0,
+        ownerName: 'Imported',
+        tracks: item.tracks ?? [],
+      });
+    }
+    for (const cpl of customPlaylists) {
+      considerLocalPlaylist({
+        id: cpl.id,
+        uri: `nimbus:custom:${cpl.id}`,
+        name: cpl.name,
+        imageUrl: cpl.tracks.find((t) => t.albumArt)?.albumArt,
+        trackCount: cpl.tracks.length,
+        ownerName: 'Your Playlist',
+        tracks: cpl.tracks,
+      });
+    }
+    for (const pl of featuredPlaylists) considerLocalPlaylist(pl);
 
     let cancelled = false;
     setSearchLoading(true);
     const timer = window.setTimeout(() => {
-      searchCatalogTracks(q, searchScope)
-        .then((tracks) => {
+      searchCatalog(q, searchScope)
+        .then(({ tracks, playlists }) => {
           if (cancelled) return;
           setSearchResults(tracks.length > 0 ? tracks : []);
+          const mergedPlaylists = [...localPlaylistMatches];
+          const seenPl = new Set(mergedPlaylists.map((p) => p.id));
+          for (const pl of playlists) {
+            if (!seenPl.has(pl.id)) {
+              seenPl.add(pl.id);
+              mergedPlaylists.push(pl);
+            }
+          }
+          setSearchPlaylistResults(mergedPlaylists);
         })
         .catch(() => {
-          if (!cancelled) setSearchResults([]);
+          if (!cancelled) {
+            setSearchResults([]);
+            setSearchPlaylistResults(localPlaylistMatches);
+          }
         })
         .finally(() => {
           if (!cancelled) setSearchLoading(false);
@@ -534,7 +637,15 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [currentRoute.page, searchQuery, searchScope]);
+  }, [
+    currentRoute.page,
+    searchQuery,
+    searchScope,
+    featuredPlaylists,
+    spotifyFeed?.userPlaylists,
+    savedLinks,
+    customPlaylists,
+  ]);
 
   // Fetch synced lyrics whenever currentTrack changes
   useEffect(() => {
@@ -596,10 +707,17 @@ export default function App() {
       source?: PlaylistSourceKind,
     ) => {
       let resolved = tracks;
-      if (resolved.length === 0 && playlistId && source === 'spotify') {
-        const fetched = await hydrateSpotifyPlaylist(playlistId);
-        if (fetched?.tracks && fetched.tracks.length > 0) {
-          resolved = fetched.tracks;
+      if (resolved.length === 0 && playlistId) {
+        if (source === 'spotify') {
+          const fetched = await hydrateSpotifyPlaylist(playlistId);
+          if (fetched?.tracks && fetched.tracks.length > 0) {
+            resolved = fetched.tracks;
+          }
+        } else if (source === 'external') {
+          const fetched = await hydrateExternalPlaylist(playlistId);
+          if (fetched?.tracks && fetched.tracks.length > 0) {
+            resolved = fetched.tracks;
+          }
         }
       }
       const list = shuffle ? shuffleTracks(resolved) : resolved;
@@ -607,7 +725,79 @@ export default function App() {
         await handlePlayTrack(list[0], list);
       }
     },
-    [hydrateSpotifyPlaylist, shuffle, handlePlayTrack],
+    [hydrateSpotifyPlaylist, hydrateExternalPlaylist, shuffle, handlePlayTrack],
+  );
+
+  // Preload next 2 queued songs cleanly so track transitions have zero delay
+  useEffect(() => {
+    if (!currentTrack || queue.length <= 1) return;
+    const idx = queue.findIndex((t) => t.id === currentTrack.id);
+    if (idx === -1) return;
+    const upcoming: SpotifyTrack[] = [];
+    for (let offset = 1; offset <= Math.min(2, queue.length - 1); offset++) {
+      upcoming.push(queue[(idx + offset) % queue.length]);
+    }
+    prefetchTracks(upcoming);
+  }, [currentTrack, queue, prefetchTracks]);
+
+  const handleOpenSearchedPlaylist = useCallback(
+    (pl: SpotifyPlaylist) => {
+      if (customPlaylists.some((c) => c.id === pl.id)) {
+        navigateTo({ page: 'playlist', playlistId: pl.id, source: 'custom' });
+        return;
+      }
+      if (savedLinks.some((l) => l.id === pl.id)) {
+        navigateTo({ page: 'playlist', playlistId: pl.id, source: 'imported' });
+        return;
+      }
+      if (featuredPlaylists.some((f) => f.id === pl.id)) {
+        navigateTo({ page: 'playlist', playlistId: pl.id, source: 'featured' });
+        return;
+      }
+      if (spotifyFeed?.userPlaylists?.some((s) => s.id === pl.id)) {
+        navigateTo({ page: 'playlist', playlistId: pl.id, source: 'spotify' });
+        return;
+      }
+      if (pl.uri.startsWith('spotify:playlist:')) {
+        if (pl.tracks && pl.tracks.length > 0) {
+          setSpotifyPlaylistCache((prev) => ({ ...prev, [pl.id]: pl }));
+        }
+        navigateTo({ page: 'playlist', playlistId: pl.id, source: 'spotify' });
+        return;
+      }
+      setExternalPlaylistCache((prev) => ({ ...prev, [pl.id]: pl }));
+      navigateTo({ page: 'playlist', playlistId: pl.id, source: 'external' });
+    },
+    [
+      customPlaylists,
+      savedLinks,
+      featuredPlaylists,
+      spotifyFeed?.userPlaylists,
+      navigateTo,
+    ],
+  );
+
+  const handlePlaySearchedPlaylist = useCallback(
+    async (pl: SpotifyPlaylist) => {
+      if (pl.tracks && pl.tracks.length > 0) {
+        await handlePlayPlaylist(pl.tracks, pl.id);
+        return;
+      }
+      const isSpotify = pl.uri.startsWith('spotify:playlist:');
+      const fetched = isSpotify
+        ? await hydrateSpotifyPlaylist(pl.id)
+        : await hydrateExternalPlaylist(pl.id);
+      if (fetched?.tracks && fetched.tracks.length > 0) {
+        await handlePlayPlaylist(
+          fetched.tracks,
+          pl.id,
+          isSpotify ? 'spotify' : 'external',
+        );
+      } else {
+        showToast('No playable songs found inside this playlist');
+      }
+    },
+    [handlePlayPlaylist, hydrateSpotifyPlaylist, hydrateExternalPlaylist, showToast],
   );
 
   const handleSkipNext = useCallback(() => {
@@ -738,6 +928,112 @@ export default function App() {
     },
     [likedTracks, profile.connected, showToast],
   );
+
+  const handleToggleAmbientLayer = useCallback(
+    (layer: 'rain' | 'vinyl' | 'hearth' | 'clear') => {
+      if (layer === 'clear') {
+        setPreferences((prev) => ({
+          ...prev,
+          ambient: {
+            ...prev.ambient,
+            rainLevel: 0,
+            vinylLevel: 0,
+            hearthLevel: 0,
+            particleType: 'none',
+          },
+        }));
+        showToast('Cleared sky ambient layers');
+        return;
+      }
+      setPreferences((prev) => {
+        const key =
+          layer === 'rain'
+            ? 'rainLevel'
+            : layer === 'vinyl'
+              ? 'vinylLevel'
+              : 'hearthLevel';
+        const defaultVol = layer === 'rain' ? 0.42 : layer === 'vinyl' ? 0.34 : 0.38;
+        const nextVal = prev.ambient[key] > 0.02 ? 0 : defaultVol;
+        const nextParticle =
+          layer === 'rain'
+            ? nextVal > 0
+              ? 'drizzle'
+              : prev.ambient.particleType === 'drizzle'
+                ? 'motes'
+                : prev.ambient.particleType
+            : prev.ambient.particleType;
+        showToast(
+          nextVal > 0
+            ? `Enabled ${layer === 'rain' ? 'Soft Rain' : layer === 'vinyl' ? 'Vinyl Crackle' : 'Sunlit Hearth'}`
+            : `Muted ${layer === 'rain' ? 'Soft Rain' : layer === 'vinyl' ? 'Vinyl Crackle' : 'Sunlit Hearth'}`,
+        );
+        return {
+          ...prev,
+          ambient: {
+            ...prev.ambient,
+            [key]: nextVal,
+            particleType: nextParticle,
+          },
+        };
+      });
+    },
+    [showToast],
+  );
+
+  // Global keyboard shortcuts: '/' search, Space play/pause, M mute, L like, F flip card, J/K prev/next
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable;
+      if (isInput) return;
+      if (e.metaKey || e.ctrlKey) return;
+
+      if (e.key === '/') {
+        e.preventDefault();
+        topSearchInputRef.current?.focus();
+        return;
+      }
+
+      if (!currentTrack) return;
+
+      const lower = e.key.toLowerCase();
+      if (e.code === 'Space') {
+        e.preventDefault();
+        void togglePlay();
+      } else if (lower === 'm') {
+        e.preventDefault();
+        const nextVol = volume === 0 ? 0.75 : 0;
+        setVolume(nextVol);
+        showToast(nextVol === 0 ? 'Muted audio' : 'Unmuted audio');
+      } else if (lower === 'l') {
+        e.preventDefault();
+        handleToggleLike(currentTrack);
+      } else if (lower === 'f') {
+        e.preventDefault();
+        setMusicCardOpen((o) => !o);
+      } else if (lower === 'j' || (e.shiftKey && e.key === 'ArrowLeft')) {
+        e.preventDefault();
+        handleSkipPrev();
+      } else if (lower === 'k' || (e.shiftKey && e.key === 'ArrowRight')) {
+        e.preventDefault();
+        handleSkipNext();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    currentTrack,
+    togglePlay,
+    volume,
+    setVolume,
+    showToast,
+    handleToggleLike,
+    handleSkipPrev,
+    handleSkipNext,
+  ]);
 
   const handleAddToQueue = useCallback(
     (track: SpotifyTrack) => {
@@ -918,6 +1214,48 @@ export default function App() {
     [profile.connected, currentTrack, navigateTo, showToast],
   );
 
+  const handleTogglePinPlaylist = useCallback(
+    (id: string) => {
+      setPinnedIds((prev) => {
+        const exists = prev.includes(id);
+        const next = exists ? prev.filter((x) => x !== id) : [id, ...prev];
+        showToast(exists ? 'Unpinned from library' : 'Pinned to top of library');
+        return savePinnedPlaylistIds(next);
+      });
+    },
+    [showToast],
+  );
+
+  const handleRenameCustomPlaylist = useCallback(
+    (id: string, nextName: string) => {
+      const cleaned = nextName.trim();
+      if (!cleaned) return;
+      setCustomPlaylists((prev) =>
+        saveCustomPlaylists(
+          prev.map((pl) => (pl.id === id ? { ...pl, name: cleaned } : pl)),
+        ),
+      );
+      showToast(`Renamed playlist to "${cleaned}"`);
+    },
+    [showToast],
+  );
+
+  const handleRemoveTrackFromCustomPlaylist = useCallback(
+    (playlistId: string, track: SpotifyTrack) => {
+      setCustomPlaylists((prev) =>
+        saveCustomPlaylists(
+          prev.map((pl) =>
+            pl.id === playlistId
+              ? { ...pl, tracks: pl.tracks.filter((t) => t.id !== track.id) }
+              : pl,
+          ),
+        ),
+      );
+      showToast(`Removed "${track.name}" from playlist`);
+    },
+    [showToast],
+  );
+
   const handleOpenArtist = useCallback(
     (artistName: string, artistId?: string) => {
       if (profile.connected && artistId && /^[A-Za-z0-9]{10,40}$/.test(artistId)) {
@@ -972,12 +1310,43 @@ export default function App() {
     [likedTracks],
   );
 
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+
   const playbackSourceLabel = useMemo(() => {
-    if (currentTrack?.sourceTag) return currentTrack.sourceTag;
-    if (sourceMode === 'full') return 'Full Track Stream';
-    if (sourceMode === 'preview') return 'Audio Preview';
-    return 'Nimbus Lo-Fi Synth';
-  }, [currentTrack?.sourceTag, sourceMode]);
+    const providerLabel =
+      streamProvider === 'youtube'
+        ? 'YouTube'
+        : streamProvider === 'jiosaavn'
+          ? 'JioSaavn 320k'
+          : streamProvider === 'audius'
+            ? 'Audius'
+            : streamProvider === 'itunes'
+              ? 'Apple iTunes (30s preview)'
+              : streamProvider === 'spotify-preview'
+                ? 'Spotify (30s preview)'
+                : streamProvider === 'audio'
+                  ? 'Direct Audio'
+                  : sourceMode === 'full'
+                    ? 'YouTube / Audio'
+                    : sourceMode === 'preview'
+                      ? 'Audio Preview'
+                      : 'Nimbus Lo-Fi Synth';
+
+    const hasSpotifyMeta =
+      currentTrack?.metadataSource === 'Spotify' ||
+      currentTrack?.uri.startsWith('spotify:') ||
+      currentTrack?.sourceTag?.includes('Spotify');
+    if (hasSpotifyMeta) {
+      return `Spotify list · Audio: ${providerLabel}`;
+    }
+    if (
+      currentTrack?.metadataSource === 'Deezer' ||
+      currentTrack?.sourceTag?.includes('Deezer')
+    ) {
+      return `Deezer list · Audio: ${providerLabel}`;
+    }
+    return `Audio: ${providerLabel}`;
+  }, [currentTrack, sourceMode, streamProvider]);
 
   // Unified non-overlapping playlists between Quick Picks & Shelf
   const allCombinedPlaylists = useMemo(() => {
@@ -1070,6 +1439,7 @@ export default function App() {
         owner: 'Spotify',
         imageUrl: found.imageUrl,
         tracks: found.tracks ?? [],
+        shareUrl: found.spotifyUrl,
         source: 'imported' as const,
       };
     }
@@ -1084,6 +1454,20 @@ export default function App() {
         owner: profile.displayName,
         tracks: found.tracks,
         source: 'custom' as const,
+      };
+    }
+
+    if (currentRoute.source === 'external') {
+      const cached = externalPlaylistCache[currentRoute.playlistId];
+      if (!cached) return null;
+      return {
+        id: cached.id,
+        title: cached.name,
+        subtitle: cached.description || 'Public Playlist (Metadata)',
+        owner: cached.ownerName || 'Playlist',
+        imageUrl: cached.imageUrl,
+        tracks: cached.tracks ?? [],
+        source: 'external' as const,
       };
     }
 
@@ -1121,6 +1505,7 @@ export default function App() {
   }, [
     currentRoute,
     spotifyPlaylistCache,
+    externalPlaylistCache,
     spotifyFeed?.userPlaylists,
     savedLinks,
     customPlaylists,
@@ -1189,6 +1574,7 @@ export default function App() {
         {/* Animated Three.js 3D Cloud & Music Sky */}
         <CloudSkyBackground
           ambient={preferences.ambient}
+          activeAroma={activeTimeAroma}
           isPlaying={isPlaying}
           customBgUrl={customBgUrl}
           customBgType={customBgType}
@@ -1305,138 +1691,96 @@ export default function App() {
                   </div>
                 </motion.button>
 
-                {spotifyFeed?.userPlaylists.map((pl) => {
-                  const selected =
-                    currentRoute.page === 'playlist' &&
-                    currentRoute.source === 'spotify' &&
-                    currentRoute.playlistId === pl.id;
-                  return (
-                    <motion.button
-                      key={`side_sp_${pl.id}`}
-                      type="button"
-                      whileHover={{ x: 3 }}
-                      whileTap={{ scale: 0.98 }}
-                      onClick={() =>
-                        navigateTo({
-                          page: 'playlist',
-                          playlistId: pl.id,
-                          source: 'spotify',
-                        })
-                      }
-                      className={`w-full flex items-center gap-3 p-2 rounded-2xl text-left cursor-pointer border transition-colors ${
-                        selected
-                          ? 'bg-[#E2F4FF] border-white shadow-sm'
-                          : 'bg-white/65 hover:bg-white border-white/80'
-                      }`}
-                    >
-                      {pl.imageUrl ? (
-                        <img
-                          src={pl.imageUrl}
-                          alt={pl.name}
-                          referrerPolicy="no-referrer"
-                          className="w-9 h-9 object-cover rounded-xl border border-white shrink-0"
-                        />
-                      ) : (
-                        <div className="w-9 h-9 rounded-xl bg-[#E4F6FF] text-[#2484C4] flex items-center justify-center shrink-0">
-                          <Music className="w-4 h-4" />
+                {[
+                  ...(spotifyFeed?.userPlaylists ?? []).map((pl) => ({
+                    key: `side_sp_${pl.id}`,
+                    id: pl.id,
+                    title: pl.name,
+                    subtitle: `Spotify · ${pl.trackCount} songs`,
+                    imageUrl: pl.imageUrl,
+                    source: 'spotify' as const,
+                    kind: 'spotify' as const,
+                  })),
+                  ...savedLinks.map((item) => ({
+                    key: `side_imp_${item.id}`,
+                    id: item.id,
+                    title: item.title,
+                    subtitle: `Imported · ${item.tracks?.length ?? 0} songs`,
+                    imageUrl: item.imageUrl,
+                    source: 'imported' as const,
+                    kind: 'imported' as const,
+                  })),
+                  ...customPlaylists.map((cpl) => ({
+                    key: `side_cust_${cpl.id}`,
+                    id: cpl.id,
+                    title: cpl.name,
+                    subtitle: `Custom · ${cpl.tracks.length} songs`,
+                    imageUrl: cpl.tracks.find((t) => t.albumArt)?.albumArt,
+                    source: 'custom' as const,
+                    kind: 'custom' as const,
+                  })),
+                ]
+                  .sort((a, b) => {
+                    const ap = pinnedSet.has(a.id) ? 1 : 0;
+                    const bp = pinnedSet.has(b.id) ? 1 : 0;
+                    return bp - ap;
+                  })
+                  .map((entry) => {
+                    const selected =
+                      currentRoute.page === 'playlist' &&
+                      currentRoute.playlistId === entry.id;
+                    const pinned = pinnedSet.has(entry.id);
+                    return (
+                      <motion.button
+                        key={entry.key}
+                        type="button"
+                        whileHover={{ x: 3 }}
+                        whileTap={{ scale: 0.98 }}
+                        onClick={() =>
+                          navigateTo({
+                            page: 'playlist',
+                            playlistId: entry.id,
+                            source: entry.source,
+                          })
+                        }
+                        className={`w-full flex items-center gap-3 p-2 rounded-2xl text-left cursor-pointer border transition-colors ${
+                          selected
+                            ? 'bg-[#E2F4FF] border-white shadow-sm'
+                            : 'bg-white/65 hover:bg-white border-white/80'
+                        }`}
+                      >
+                        {entry.imageUrl ? (
+                          <img
+                            src={entry.imageUrl}
+                            alt={entry.title}
+                            referrerPolicy="no-referrer"
+                            className="w-9 h-9 object-cover rounded-xl border border-white shrink-0"
+                          />
+                        ) : (
+                          <div className="w-9 h-9 rounded-xl bg-[#E4F6FF] text-[#2484C4] flex items-center justify-center shrink-0">
+                            {entry.kind === 'custom' ? (
+                              <Cloud className="w-4 h-4" />
+                            ) : entry.kind === 'imported' ? (
+                              <Link2 className="w-4 h-4" />
+                            ) : (
+                              <Music className="w-4 h-4" />
+                            )}
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-[#0F2942] truncate flex items-center gap-1">
+                            {pinned && (
+                              <Pin className="w-3 h-3 text-[#2C92D5] fill-current shrink-0" />
+                            )}
+                            <span className="truncate">{entry.title}</span>
+                          </div>
+                          <div className="text-[11px] text-[#527494] truncate">
+                            {entry.subtitle}
+                          </div>
                         </div>
-                      )}
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#0F2942] truncate">
-                          {pl.name}
-                        </div>
-                        <div className="text-[11px] text-[#527494] truncate">
-                          Spotify · {pl.trackCount} songs
-                        </div>
-                      </div>
-                    </motion.button>
-                  );
-                })}
-
-                {savedLinks.map((item) => {
-                  const selected =
-                    currentRoute.page === 'playlist' &&
-                    currentRoute.playlistId === item.id;
-                  return (
-                    <motion.button
-                      key={`side_imp_${item.id}`}
-                      type="button"
-                      whileHover={{ x: 3 }}
-                      whileTap={{ scale: 0.98 }}
-                      onClick={() =>
-                        navigateTo({
-                          page: 'playlist',
-                          playlistId: item.id,
-                          source: 'imported',
-                        })
-                      }
-                      className={`w-full flex items-center gap-3 p-2 rounded-2xl text-left cursor-pointer border transition-colors ${
-                        selected
-                          ? 'bg-[#E2F4FF] border-white shadow-sm'
-                          : 'bg-white/65 hover:bg-white border-white/80'
-                      }`}
-                    >
-                      {item.imageUrl ? (
-                        <img
-                          src={item.imageUrl}
-                          alt={item.title}
-                          referrerPolicy="no-referrer"
-                          className="w-9 h-9 object-cover rounded-xl border border-white shrink-0"
-                        />
-                      ) : (
-                        <div className="w-9 h-9 rounded-xl bg-[#E4F6FF] text-[#2484C4] flex items-center justify-center shrink-0">
-                          <Link2 className="w-4 h-4" />
-                        </div>
-                      )}
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#0F2942] truncate">
-                          {item.title}
-                        </div>
-                        <div className="text-[11px] text-[#527494] truncate">
-                          Imported · {item.tracks?.length ?? 0} songs
-                        </div>
-                      </div>
-                    </motion.button>
-                  );
-                })}
-
-                {customPlaylists.map((cpl) => {
-                  const selected =
-                    currentRoute.page === 'playlist' &&
-                    currentRoute.playlistId === cpl.id;
-                  return (
-                    <motion.button
-                      key={`side_cust_${cpl.id}`}
-                      type="button"
-                      whileHover={{ x: 3 }}
-                      whileTap={{ scale: 0.98 }}
-                      onClick={() =>
-                        navigateTo({
-                          page: 'playlist',
-                          playlistId: cpl.id,
-                          source: 'custom',
-                        })
-                      }
-                      className={`w-full flex items-center gap-3 p-2 rounded-2xl text-left cursor-pointer border transition-colors ${
-                        selected
-                          ? 'bg-[#E2F4FF] border-white shadow-sm'
-                          : 'bg-white/65 hover:bg-white border-white/80'
-                      }`}
-                    >
-                      <div className="w-9 h-9 rounded-xl bg-[#E4F6FF] text-[#2484C4] flex items-center justify-center shrink-0">
-                        <Cloud className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-[#0F2942] truncate">
-                          {cpl.name}
-                        </div>
-                        <div className="text-[11px] text-[#527494] truncate">
-                          Custom · {cpl.tracks.length} songs
-                        </div>
-                      </div>
-                    </motion.button>
-                  );
-                })}
+                      </motion.button>
+                    );
+                  })}
               </div>
             </CloudCard>
           </aside>
@@ -1448,7 +1792,7 @@ export default function App() {
               initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
               transition={CLOUD_SPRING}
-              className="cloud-surface rounded-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+              className="relative z-20 cloud-surface rounded-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
             >
               <div className="flex items-center gap-2 shrink-0">
                 <CloudButton
@@ -1609,6 +1953,9 @@ export default function App() {
                     onAddToPlaylist={handleAddToPlaylist}
                     onCreatePlaylistWithTrack={handleCreatePlaylistWithTrack}
                     onOpenLibrary={() => navigateTo({ page: 'library' })}
+                    ambient={preferences.ambient}
+                    activeAroma={activeTimeAroma}
+                    onToggleAmbientLayer={handleToggleAmbientLayer}
                   />
                 )}
 
@@ -1618,6 +1965,7 @@ export default function App() {
                     scope={searchScope}
                     loading={searchLoading}
                     results={searchResults}
+                    playlistResults={searchPlaylistResults}
                     currentTrackId={currentTrack?.id}
                     isPlaying={isPlaying}
                     likedIds={likedIds}
@@ -1625,6 +1973,8 @@ export default function App() {
                     onChangeQuery={setSearchQuery}
                     onChangeScope={setSearchScope}
                     onSelectMood={(moodQuery) => setSearchQuery(moodQuery)}
+                    onOpenPlaylist={handleOpenSearchedPlaylist}
+                    onPlayPlaylist={(pl) => void handlePlaySearchedPlaylist(pl)}
                     onPlayTrack={(track, q) => void handlePlayTrack(track, q)}
                     onTogglePlay={() => void togglePlay()}
                     onToggleLike={handleToggleLike}
@@ -1641,8 +1991,11 @@ export default function App() {
                   <LibraryPage
                     spotifyConnected={profile.connected}
                     userSpotifyPlaylists={spotifyFeed?.userPlaylists ?? []}
+                    savedAlbums={spotifyFeed?.savedAlbums ?? []}
+                    topArtists={spotifyFeed?.topArtists ?? []}
                     savedLinks={savedLinks}
                     customPlaylists={customPlaylists}
+                    pinnedIds={pinnedIds}
                     likedTracks={likedTracks}
                     history={history}
                     currentTrackId={currentTrack?.id}
@@ -1651,10 +2004,20 @@ export default function App() {
                     onOpenPlaylist={(playlistId, source) =>
                       navigateTo({ page: 'playlist', playlistId, source })
                     }
+                    onPlayPlaylist={(tracks, playlistId, source) =>
+                      void handlePlayPlaylist(tracks, playlistId, source)
+                    }
+                    onOpenAlbum={(albumId) => {
+                      void handleImportSpotifyLink(
+                        `https://open.spotify.com/album/${albumId}`,
+                      );
+                    }}
                     onExploreHome={() => navigateTo({ page: 'home' })}
+                    onTogglePinPlaylist={handleTogglePinPlaylist}
                     onCreateCustomPlaylist={(name) =>
                       void handleCreateCustomPlaylist(name)
                     }
+                    onRenameCustomPlaylist={handleRenameCustomPlaylist}
                     onDeleteCustomPlaylist={(id) =>
                       setCustomPlaylists((prev) =>
                         saveCustomPlaylists(prev.filter((c) => c.id !== id)),
@@ -1672,6 +2035,11 @@ export default function App() {
                     }}
                     onImportSpotifyLink={handleImportSpotifyLink}
                     onPlayTrack={(track, q) => void handlePlayTrack(track, q)}
+                    onPlayAllTracks={(tracks, shouldShuffle) => {
+                      setShuffle(shouldShuffle);
+                      const list = shouldShuffle ? shuffleTracks(tracks) : tracks;
+                      if (list[0]) void handlePlayTrack(list[0], list);
+                    }}
                     onTogglePlay={() => void togglePlay()}
                     onToggleLike={handleToggleLike}
                     onAddToQueue={handleAddToQueue}
@@ -1693,6 +2061,12 @@ export default function App() {
                     tracks={activePlaylistData.tracks}
                     loading={loadingPlaylistId === activePlaylistData.id}
                     source={activePlaylistData.source}
+                    isPinned={pinnedSet.has(activePlaylistData.id)}
+                    shareUrl={
+                      'shareUrl' in activePlaylistData
+                        ? activePlaylistData.shareUrl
+                        : undefined
+                    }
                     currentTrackId={currentTrack?.id}
                     isPlaying={isPlaying}
                     likedIds={likedIds}
@@ -1703,6 +2077,22 @@ export default function App() {
                       if (list[0]) void handlePlayTrack(list[0], list);
                     }}
                     onAddAllToQueue={handleAddAllToQueue}
+                    onTogglePin={() => handleTogglePinPlaylist(activePlaylistData.id)}
+                    onRenamePlaylist={
+                      activePlaylistData.source === 'custom'
+                        ? (nextName) =>
+                            handleRenameCustomPlaylist(activePlaylistData.id, nextName)
+                        : undefined
+                    }
+                    onRemoveTrackFromPlaylist={
+                      activePlaylistData.source === 'custom'
+                        ? (track) =>
+                            handleRemoveTrackFromCustomPlaylist(
+                              activePlaylistData.id,
+                              track,
+                            )
+                        : undefined
+                    }
                     onRemovePlaylist={() => {
                       if (activePlaylistData.source === 'imported') {
                         setSavedLinks((prev) =>

@@ -1,6 +1,12 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import type { CustomPlaylist, SearchScope, SpotifyTrack } from '../types/nimbus';
+import { Cloud, Play } from 'lucide-react';
+import type {
+  CustomPlaylist,
+  SearchScope,
+  SpotifyPlaylist,
+  SpotifyTrack,
+} from '../types/nimbus';
 import { CLOUD_SPRING, CloudCard } from '../components/cloud/CloudPrimitives';
 import { TrackListTable } from '../components/TrackListTable';
 
@@ -9,6 +15,7 @@ interface SearchPageProps {
   scope: SearchScope;
   loading: boolean;
   results: SpotifyTrack[];
+  playlistResults: SpotifyPlaylist[];
   currentTrackId?: string | null;
   isPlaying: boolean;
   likedIds: Set<string>;
@@ -16,6 +23,8 @@ interface SearchPageProps {
   onChangeQuery: (q: string) => void;
   onChangeScope: (s: SearchScope) => void;
   onSelectMood: (moodQuery: string) => void;
+  onOpenPlaylist: (playlist: SpotifyPlaylist) => void;
+  onPlayPlaylist: (playlist: SpotifyPlaylist) => void;
   onPlayTrack: (track: SpotifyTrack, queue: SpotifyTrack[]) => void;
   onTogglePlay: () => void;
   onToggleLike: (track: SpotifyTrack) => void;
@@ -57,6 +66,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   scope,
   loading,
   results,
+  playlistResults,
   currentTrackId,
   isPlaying,
   likedIds,
@@ -64,6 +74,8 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   onChangeQuery,
   onChangeScope,
   onSelectMood,
+  onOpenPlaylist,
+  onPlayPlaylist,
   onPlayTrack,
   onTogglePlay,
   onToggleLike,
@@ -87,10 +99,13 @@ export const SearchPage: React.FC<SearchPageProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-4">
           <div>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0F2942]">
-              Search &amp; Creator Versions
+              Search Playlists &amp; Songs
             </h1>
             <p className="text-xs sm:text-sm text-[#4E6F8E] mt-1">
-              Type in the top sky bar above (or press /) for official songs, fan edits, covers, slowed + reverb versions, and remixes.
+              Type in the top sky bar above (or press /) to find playlists, official songs, fan edits, covers, and remixes.
+            </p>
+            <p className="text-[11px] text-[#527494] mt-1.5">
+              Source transparency: Track lists can come from Spotify, Deezer, or Audius metadata; full-length audio streams come from YouTube, JioSaavn, Audius, or Apple iTunes (not DRM-locked Spotify servers).
             </p>
           </div>
 
@@ -171,20 +186,84 @@ export const SearchPage: React.FC<SearchPageProps> = ({
         </div>
       </section>
 
-      {/* Results */}
+      {/* Matching Playlists Section */}
+      {!loading && playlistResults.length > 0 && (
+        <section>
+          <div className="flex items-center justify-between mb-3 px-1">
+            <h2 className="font-display text-lg font-semibold text-[#0F2942]">
+              {query.trim() ? `Playlists matching "${query}"` : 'Featured Sky Playlists'}
+            </h2>
+            <span className="text-xs text-[#4E6F8E]">
+              {playlistResults.length} playlists
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-4">
+            {playlistResults.map((pl, idx) => (
+              <CloudCard
+                key={`search_pl_${pl.id}`}
+                interactive
+                staggerDelay={Math.min(idx * 0.035, 0.2)}
+                onClick={() => onOpenPlaylist(pl)}
+                className="p-4 flex flex-col gap-3 group"
+              >
+                <div className="relative aspect-square w-full overflow-hidden rounded-3xl border border-white bg-[#E3F4FF]">
+                  {pl.imageUrl ? (
+                    <img
+                      src={pl.imageUrl}
+                      alt={pl.name}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-[#2484C4]">
+                      <Cloud className="w-10 h-10" />
+                    </div>
+                  )}
+                  <motion.button
+                    type="button"
+                    whileHover={{ scale: 1.12 }}
+                    whileTap={{ scale: 0.9 }}
+                    aria-label={`Play ${pl.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onPlayPlaylist(pl);
+                    }}
+                    className="absolute bottom-2.5 right-2.5 w-10 h-10 rounded-full bg-gradient-to-b from-[#3EA2E3] to-[#237EC0] text-white flex items-center justify-center shadow-lg opacity-95 cursor-pointer"
+                  >
+                    <Play className="w-4 h-4 fill-current ml-0.5" />
+                  </motion.button>
+                </div>
+
+                <div className="min-w-0">
+                  <div className="font-display text-sm font-semibold text-[#0F2942] truncate">
+                    {pl.name}
+                  </div>
+                  <div className="text-xs text-[#527494] truncate mt-0.5">
+                    {pl.trackCount > 0 ? `${pl.trackCount} songs · ` : ''}
+                    {pl.ownerName || 'Playlist'}
+                  </div>
+                </div>
+              </CloudCard>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Song Results */}
       <section>
         <div className="flex items-center justify-between mb-3 px-1">
           <h2 className="font-display text-lg font-semibold text-[#0F2942]">
-            {query.trim() ? `Results for "${query}"` : 'Trending Sky Picks'}
+            {query.trim() ? `Songs for "${query}"` : 'Trending Sky Picks'}
           </h2>
           <span className="text-xs text-[#4E6F8E]">
-            {loading ? 'Searching creators & releases...' : `${results.length} songs`}
+            {loading ? 'Searching playlists, creators & releases...' : `${results.length} songs`}
           </span>
         </div>
 
         {loading ? (
           <CloudCard className="p-10 text-center text-sm text-[#4E6F8E]">
-            Searching official releases and creator edits...
+            Searching playlists, official releases, and creator edits...
           </CloudCard>
         ) : (
           <TrackListTable
@@ -193,7 +272,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
             isPlaying={isPlaying}
             likedIds={likedIds}
             customPlaylists={customPlaylists}
-            emptyText="Try typing a song title, creator name, cover, or remix in the search bar above."
+            emptyText="Try typing a playlist, song title, creator name, cover, or remix in the search bar above."
             onPlayTrack={onPlayTrack}
             onTogglePlay={onTogglePlay}
             onToggleLike={onToggleLike}

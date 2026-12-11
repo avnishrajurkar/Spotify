@@ -1,7 +1,8 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { Cloud, Play, UserCheck } from 'lucide-react';
+import { Cloud, CloudRain, Disc3, Flame, Play, Sparkles, UserCheck } from 'lucide-react';
 import type {
+  AmbientConfig,
   CustomPlaylist,
   ListeningHistoryEntry,
   SpotifyArtist,
@@ -15,6 +16,10 @@ import {
   CloudCard,
 } from '../components/cloud/CloudPrimitives';
 import { TrackListTable } from '../components/TrackListTable';
+import {
+  TIME_AROMA_PROFILES,
+  type TimeAromaId,
+} from '../utils/timeAroma';
 
 interface HomePageProps {
   displayName: string;
@@ -56,6 +61,9 @@ interface HomePageProps {
   onAddToPlaylist: (playlistId: string, track: SpotifyTrack) => void;
   onCreatePlaylistWithTrack: (name: string, track: SpotifyTrack) => void;
   onOpenLibrary: () => void;
+  ambient?: AmbientConfig;
+  activeAroma?: TimeAromaId;
+  onToggleAmbientLayer?: (layer: 'rain' | 'vinyl' | 'hearth' | 'clear') => void;
 }
 
 function getTimeGreeting(): string {
@@ -94,7 +102,11 @@ export const HomePage: React.FC<HomePageProps> = ({
   onAddToPlaylist,
   onCreatePlaylistWithTrack,
   onOpenLibrary,
+  ambient,
+  activeAroma = 'afternoon',
+  onToggleAmbientLayer,
 }) => {
+  const aromaProfile = TIME_AROMA_PROFILES[activeAroma];
   const jumpBackTracks =
     recentHistory.length > 0
       ? recentHistory
@@ -105,19 +117,27 @@ export const HomePage: React.FC<HomePageProps> = ({
         ? spotifyRecentTracks.slice(0, 8)
         : starterTracks;
 
+  const hasAnyAmbience = Boolean(
+    ambient &&
+      (ambient.rainLevel > 0.02 ||
+        ambient.vinylLevel > 0.02 ||
+        ambient.hearthLevel > 0.02),
+  );
+
   return (
     <div className="space-y-7">
       {/* Cloud-Shaped Greeting Hero & Quick Picks */}
       <CloudCard shape="cloud" className="p-6 sm:p-8">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
           <div>
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0F2942]">
               {getTimeGreeting()}, {displayName}
             </h1>
             <p className="text-xs sm:text-sm text-[#4E6F8E] mt-1">
+              {aromaProfile.label} ({aromaProfile.subtitle}) ·{' '}
               {spotifyConnected
-                ? 'Synced with your Spotify feed · hover the bottom cover bubble for full beat controls.'
-                : 'Sign in with Spotify above for your personal feed, or import any playlist in Library.'}
+                ? 'Synced with your Spotify library.'
+                : 'Import any public Spotify playlist or search playlists & songs.'}
             </p>
           </div>
 
@@ -127,6 +147,73 @@ export const HomePage: React.FC<HomePageProps> = ({
             </CloudButton>
           </div>
         </div>
+
+        {/* One-Tap Sky Soundscape Layer Mixer */}
+        {ambient && onToggleAmbientLayer && (
+          <div className="flex flex-wrap items-center gap-2 mb-5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#2C92D5] mr-1 flex items-center gap-1 whitespace-nowrap">
+              <Sparkles className="w-3.5 h-3.5" />
+              Sky Soundscape:
+            </span>
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.03 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => onToggleAmbientLayer('rain')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border transition-colors whitespace-nowrap shrink-0 ${
+                ambient.rainLevel > 0.02
+                  ? 'bg-gradient-to-b from-[#3EA2E3] to-[#237EC0] text-white border-white shadow-sm'
+                  : 'bg-white/78 hover:bg-white text-[#17669B] border-white'
+              }`}
+            >
+              <CloudRain className="w-3.5 h-3.5" />
+              <span>Soft Rain</span>
+            </motion.button>
+
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.03 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => onToggleAmbientLayer('vinyl')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border transition-colors whitespace-nowrap shrink-0 ${
+                ambient.vinylLevel > 0.02
+                  ? 'bg-gradient-to-b from-[#3EA2E3] to-[#237EC0] text-white border-white shadow-sm'
+                  : 'bg-white/78 hover:bg-white text-[#17669B] border-white'
+              }`}
+            >
+              <Disc3 className="w-3.5 h-3.5" />
+              <span>Vinyl Crackle</span>
+            </motion.button>
+
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.03 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => onToggleAmbientLayer('hearth')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border transition-colors whitespace-nowrap shrink-0 ${
+                ambient.hearthLevel > 0.02
+                  ? 'bg-gradient-to-b from-[#3EA2E3] to-[#237EC0] text-white border-white shadow-sm'
+                  : 'bg-white/78 hover:bg-white text-[#17669B] border-white'
+              }`}
+            >
+              <Flame className="w-3.5 h-3.5" />
+              <span>Sunlit Hearth</span>
+            </motion.button>
+
+            {hasAnyAmbience && (
+              <motion.button
+                type="button"
+                initial={{ opacity: 0, scale: 0.9 }}
+                animate={{ opacity: 1, scale: 1 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={() => onToggleAmbientLayer('clear')}
+                className="inline-flex items-center px-2.5 py-1.5 rounded-full text-[11px] font-semibold text-[#4E6F8E] hover:text-[#0F2942] bg-white/55 hover:bg-white border border-white/80 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Clear Sky
+              </motion.button>
+            )}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {quickPlayPlaylists.map((pl, idx) => (

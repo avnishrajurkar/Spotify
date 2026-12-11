@@ -39,8 +39,23 @@ export function getExpectedOrigin(): string {
 
 export function isAllowedRequestOrigin(
   originHeader: string | undefined,
+  requestHost?: string | undefined,
 ): boolean {
-  return Boolean(originHeader && originHeader === getExpectedOrigin());
+  if (!originHeader) return false;
+  if (originHeader === getExpectedOrigin()) return true;
+  if (requestHost) {
+    try {
+      const originHost = new URL(originHeader).host;
+      const expectedHosts = requestHost
+        .split(',')
+        .map((h) => h.trim())
+        .filter(Boolean);
+      if (expectedHosts.includes(originHost)) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function getRedirectUri(callbackPath = '/auth/callback'): string {

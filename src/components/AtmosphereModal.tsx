@@ -1,7 +1,20 @@
 import React, { useRef } from 'react';
-import { Cloud, Disc, Droplets, Flame, Trash2, Upload } from 'lucide-react';
+import { Cloud, Disc, Droplets, Flame, SunMoon, Trash2, Upload } from 'lucide-react';
 import type { AmbientConfig, ThemeId } from '../types/nimbus';
+import {
+  TIME_AROMA_PROFILES,
+  resolveTimeAroma,
+  type TimeAromaMode,
+} from '../utils/timeAroma';
 import { CloudButton, CloudModal } from './cloud/CloudPrimitives';
+
+const AROMA_OPTIONS: Array<{ id: TimeAromaMode; label: string }> = [
+  { id: 'auto', label: 'Auto (Clock)' },
+  { id: 'morning', label: 'Morning' },
+  { id: 'afternoon', label: 'Afternoon' },
+  { id: 'evening', label: 'Sunset' },
+  { id: 'night', label: 'Night' },
+];
 
 interface AtmosphereModalProps {
   open: boolean;
@@ -34,14 +47,54 @@ export const AtmosphereModal: React.FC<AtmosphereModalProps> = ({
     onChangeAmbient({ ...ambient, ...patch });
   };
 
+  const activeAroma = resolveTimeAroma(ambient.timeAroma ?? 'auto');
+  const activeProfile = TIME_AROMA_PROFILES[activeAroma];
+
   return (
     <CloudModal
       open={open}
       onClose={onClose}
       title="Sky & Sound Studio"
-      subtitle="Tune cloud fog density, Web Audio ambience, and custom sky backdrops"
+      subtitle="Tune time-of-day sky aroma, cloud fog density, Web Audio ambience, and backdrops"
     >
       <div className="space-y-6">
+        {/* Time-of-Day Sky Aroma */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[#0F2942] flex items-center gap-2">
+              <SunMoon className="w-4 h-4 text-[#3898D4]" />
+              <span>Time-of-Day Sky Aroma</span>
+            </h3>
+            <span className="text-[11px] font-medium text-[#2C92D5]">
+              {activeProfile.label}
+            </span>
+          </div>
+
+          <div
+            className="p-4 bg-[#F2FAFF]/90 border border-white space-y-2.5"
+            style={{ borderRadius: '28px 24px 30px 26px / 22px 28px 24px 30px' }}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {AROMA_OPTIONS.map((opt) => {
+                const selected = (ambient.timeAroma ?? 'auto') === opt.id;
+                return (
+                  <CloudButton
+                    key={opt.id}
+                    size="sm"
+                    variant={selected ? 'primary' : 'soft'}
+                    onClick={() => update({ timeAroma: opt.id })}
+                  >
+                    {opt.label}
+                  </CloudButton>
+                );
+              })}
+            </div>
+            <p className="text-xs text-[#4E6F8E]">
+              {activeProfile.subtitle}. In Auto mode, morning, afternoon, sunset, and night skies shift naturally by your local clock.
+            </p>
+          </div>
+        </section>
+
         {/* Sky Theme & Fog Controls */}
         <section className="space-y-3">
           <div className="flex items-center justify-between">

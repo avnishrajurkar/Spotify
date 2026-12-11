@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, type HTMLMotionProps } from 'motion/react';
 import { CheckCircle2, X } from 'lucide-react';
 
@@ -222,7 +223,7 @@ export const CloudModal: React.FC<CloudModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
-  return (
+  const modalContent = (
     <AnimatePresence>
       {open && (
         <motion.div
@@ -233,7 +234,7 @@ export const CloudModal: React.FC<CloudModalProps> = ({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.18 }}
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 bg-[#5BB4E6]/35 backdrop-blur-md"
+          className="fixed inset-0 z-[110] flex items-center justify-center p-4 sm:p-6 bg-[#5BB4E6]/38 backdrop-blur-md"
           onClick={onClose}
         >
           <motion.div
@@ -290,10 +291,13 @@ export const CloudModal: React.FC<CloudModalProps> = ({
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === 'undefined') return null;
+  return createPortal(modalContent, document.body);
 };
 
 export const CloudToast: React.FC<{ message: string | null }> = ({ message }) => {
-  return (
+  const toastEl = (
     <AnimatePresence>
       {message && (
         <motion.div
@@ -302,7 +306,7 @@ export const CloudToast: React.FC<{ message: string | null }> = ({ message }) =>
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: -14, scale: 0.94 }}
           transition={CLOUD_SPRING}
-          className="fixed top-4 right-4 z-50 cloud-surface-solid rounded-full px-4 py-2.5 flex items-center gap-2 text-xs font-semibold text-[#0F2942] pointer-events-none"
+          className="fixed top-4 right-4 z-[130] cloud-surface-solid rounded-full px-4 py-2.5 flex items-center gap-2 text-xs font-semibold text-[#0F2942] pointer-events-none"
         >
           <CheckCircle2 className="w-4 h-4 text-[#2C92D5] shrink-0" />
           <span>{message}</span>
@@ -310,4 +314,7 @@ export const CloudToast: React.FC<{ message: string | null }> = ({ message }) =>
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === 'undefined') return null;
+  return createPortal(toastEl, document.body);
 };

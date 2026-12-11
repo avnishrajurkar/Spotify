@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { cozyAudioEngine } from '../audio/cozyAudioEngine';
-import { resolveFullTrackStream } from '../services/nimbusMusicClient';
+import {
+  getCachedTrackStream,
+  prefetchTrackStream,
+  resolveFullTrackStream,
+} from '../services/nimbusMusicClient';
 import type { SpotifyTrack } from '../types/nimbus';
 
 interface YTPlayerInstance {
@@ -38,7 +42,31 @@ interface YTWindow extends Window {
 }
 
 export type PlaybackSourceMode = 'full' | 'preview' | 'cozy';
+export type StreamProvider =
+  | 'youtube'
+  | 'jiosaavn'
+  | 'audius'
+  | 'itunes'
+  | 'spotify-preview'
+  | 'synth'
+  | 'audio';
+
 type AudioBackendKind = 'youtube' | 'audio' | 'cozy';
+
+function detectProviderFromUrl(
+  url: string | null | undefined,
+  fallback: StreamProvider,
+): StreamProvider {
+  if (!url) return fallback;
+  const lower = url.toLowerCase();
+  if (lower.includes('saavn')) return 'jiosaavn';
+  if (lower.includes('audius')) return 'audius';
+  if (lower.includes('mzstatic.com') || lower.includes('apple.com')) return 'itunes';
+  if (lower.includes('scdn.co') || lower.includes('spotifycdn')) {
+    return 'spotify-preview';
+  }
+  return fallback;
+}
 
 export function useFullTrackPlayer(onTrackEnded: () => void) {
   const [isPlaying, setIsPlaying] = useState(false);
@@ -47,14 +75,19 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
   const [volume, setVolumeState] = useState(0.75);
   const [playbackRate, setPlaybackRateState] = useState(1);
   const [sourceMode, setSourceMode] = useState<PlaybackSourceMode>('cozy');
+  const [streamProvider, setStreamProvider] = useState<StreamProvider>('synth');
 
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const ytReadyRef = useRef(false);
+  const ytInitPromiseRef = useRef<Promise<YTPlayerInstance | null> | null>(null);
   const pendingVideoQueueRef = useRef<string[]>([]);
   const fallbackStreamRef = useRef<string | null>(null);
   const fallbackPreviewRef = useRef<string | null>(null);
   const fallbackDurationRef = useRef(180000);
   const htmlAudioRef = useRef<HTMLAudioElement | null>(null);
+  const preloadedAudioRef = useRef<{ url: string; audio: HTMLAudioElement } | null>(
+    null,
+  );
   const audioBackendRef = useRef<AudioBackendKind>('cozy');
   const activeModeRef = useRef<PlaybackSourceMode>('cozy');
   const isPlayingRef = useRef(false);
@@ -76,18 +109,34 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
     }
   }, []);
 
+  const stopYouTubeIfActive = useCallback(() => {
+    if (
+      audioBackendRef.current === 'youtube' &&
+      ytPlayerRef.current &&
+      ytReadyRef.current
+    ) {
+      try {
+        ytPlayerRef.current.stopVideo();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+  }, []);
+
   const activateCozyFallback = useCallback(
     (fallbackDurationMs = 180000) => {
       stopHtmlAudio();
+      stopYouTubeIfActive();
       audioBackendRef.current = 'cozy';
       activeModeRef.current = 'cozy';
       setSourceMode('cozy');
+      setStreamProvider('synth');
       setDurationMs(fallbackDurationMs);
       cozyAudioEngine.startCozyLoop(Math.max(0.12, volumeRef.current * 0.45));
       isPlayingRef.current = true;
       setIsPlaying(true);
     },
-    [stopHtmlAudio],
+    [stopHtmlAudio, stopYouTubeIfActive],
   );
 
   const playHtmlAudioUrl = useCallback(
@@ -100,7 +149,16 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
       try {
         cozyAudioEngine.stopCozyLoop();
         stopHtmlAudio();
-        const audio = new Audio(url);
+        stopYouTubeIfActive();
+
+        let audio: HTMLAudioElement;
+        if (preloadedAudioRef.current?.url === url) {
+          audio = preloadedAudioRef.current.audio;
+          preloadedAudioRef.current = null;
+        } else {
+          audio = new Audio(url);
+        }
+
         audio.volume = volumeRef.current;
         audio.playbackRate = playbackRateRef.current;
         audio.onloadedmetadata = () => {
@@ -108,6 +166,9 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
             setDurationMs(audio.duration * 1000);
           }
         };
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+          setDurationMs(audio.duration * 1000);
+        }
         audio.onended = () => {
           onEndedRef.current();
         };
@@ -116,6 +177,9 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         audioBackendRef.current = 'audio';
         activeModeRef.current = mode;
         setSourceMode(mode);
+        setStreamProvider(
+          detectProviderFromUrl(url, mode === 'preview' ? 'itunes' : 'audio'),
+        );
         isPlayingRef.current = true;
         setIsPlaying(true);
         return true;
@@ -124,7 +188,7 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         return false;
       }
     },
-    [stopHtmlAudio],
+    [stopHtmlAudio, stopYouTubeIfActive],
   );
 
   const activateBestFallback = useCallback(
@@ -150,8 +214,11 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
     if (ytPlayerRef.current && ytReadyRef.current) {
       return Promise.resolve(ytPlayerRef.current);
     }
+    if (ytInitPromiseRef.current) {
+      return ytInitPromiseRef.current;
+    }
 
-    return new Promise((resolve) => {
+    const initPromise = new Promise<YTPlayerInstance | null>((resolve) => {
       const win = window as YTWindow;
 
       const createPlayer = () => {
@@ -249,10 +316,52 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         }
         window.setTimeout(() => {
           if (!ytReadyRef.current) resolve(null);
-        }, 5000);
+        }, 4500);
+      }
+    }).finally(() => {
+      if (!ytReadyRef.current) {
+        ytInitPromiseRef.current = null;
       }
     });
+
+    ytInitPromiseRef.current = initPromise;
+    return initPromise;
   }, [activateBestFallback]);
+
+  // Pre-resolve upcoming queued tracks + warm HTMLAudio for zero-gap next playback
+  const prefetchTracks = useCallback((upcoming: SpotifyTrack[]) => {
+    const candidates = upcoming.filter((t) => !t.isLocalFallback).slice(0, 2);
+    if (candidates.length === 0) return;
+
+    candidates.forEach((track, idx) => {
+      void prefetchTrackStream(track).then((resolved) => {
+        if (idx !== 0) return;
+        const targetUrl =
+          track.streamUrl || resolved?.streamUrl || track.previewUrl || resolved?.previewUrl;
+        if (targetUrl && preloadedAudioRef.current?.url !== targetUrl) {
+          const audio = new Audio();
+          audio.preload = 'auto';
+          audio.src = targetUrl;
+          audio.load();
+          preloadedAudioRef.current = { url: targetUrl, audio };
+        }
+      });
+
+      if (idx === 0) {
+        const directUrl =
+          track.streamUrl ||
+          getCachedTrackStream(track.name, track.artists[0] || '')?.streamUrl ||
+          track.previewUrl;
+        if (directUrl && preloadedAudioRef.current?.url !== directUrl) {
+          const audio = new Audio();
+          audio.preload = 'auto';
+          audio.src = directUrl;
+          audio.load();
+          preloadedAudioRef.current = { url: directUrl, audio };
+        }
+      }
+    });
+  }, []);
 
   // Poll progress cleanly for all playback modes
   useEffect(() => {
@@ -294,27 +403,26 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
       pendingVideoQueueRef.current = [];
       setProgressMs(0);
       setDurationMs(fallbackDur);
-      stopHtmlAudio();
       cozyAudioEngine.stopCozyLoop();
-
-      if (ytPlayerRef.current && ytReadyRef.current) {
-        try {
-          ytPlayerRef.current.stopVideo();
-        } catch {
-          // Ignore stop errors
-        }
-      }
 
       if (track.isLocalFallback) {
         activateCozyFallback(fallbackDur);
         return;
       }
 
+      // Warm YouTube IFrame API quietly in background so future YouTube transitions are instant
+      if (!ytReadyRef.current) {
+        void ensureYouTubePlayer();
+      }
+
+      const cached = getCachedTrackStream(track.name, track.artists[0] || '');
       let videoIds: string[] = track.youtubeVideoId
         ? [track.youtubeVideoId]
-        : [];
-      let resolvedStream: string | null = track.streamUrl ?? null;
-      let resolvedPreview: string | null = track.previewUrl ?? null;
+        : cached?.videoIds ?? [];
+      let resolvedStream: string | null =
+        track.streamUrl ?? cached?.streamUrl ?? null;
+      let resolvedPreview: string | null =
+        track.previewUrl ?? cached?.previewUrl ?? null;
 
       if (resolvedStream) {
         fallbackStreamRef.current = resolvedStream;
@@ -360,9 +468,11 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
         if (attemptId !== playAttemptIdRef.current) return;
 
         if (player) {
+          stopHtmlAudio();
           audioBackendRef.current = 'youtube';
           activeModeRef.current = 'full';
           setSourceMode('full');
+          setStreamProvider('youtube');
           pendingVideoQueueRef.current = videoIds.slice(1);
           player.setVolume(Math.round(volumeRef.current * 100));
           player.setPlaybackRate?.(playbackRateRef.current);
@@ -476,6 +586,10 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
   useEffect(() => {
     return () => {
       stopHtmlAudio();
+      if (preloadedAudioRef.current) {
+        preloadedAudioRef.current.audio.src = '';
+        preloadedAudioRef.current = null;
+      }
       cozyAudioEngine.stopCozyLoop();
       if (ytPlayerRef.current) {
         try {
@@ -494,7 +608,9 @@ export function useFullTrackPlayer(onTrackEnded: () => void) {
     volume,
     playbackRate,
     sourceMode,
+    streamProvider,
     playTrack,
+    prefetchTracks,
     togglePlay,
     seek,
     setVolume,
