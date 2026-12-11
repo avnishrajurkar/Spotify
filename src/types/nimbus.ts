@@ -133,3 +133,26 @@ export interface LyricsResult {
   syncedLyrics: string | null;
   plainLyrics: string | null;
 }
+
+export interface TrackTasteStats {
+  plays: number;
+  fullListens: number;
+  earlySkips: number;
+  repeats: number;
+  liked: boolean;
+  lastPlayedAt: number;
+  lastCompletionRatio: number;
+}
+
+export interface UserTasteProfile {
+  artistWeights: Record<string, number>;
+  vibeWeights: Record<string, number>;
+  keywordWeights: Record<string, number>;
+  trackStats: Record<string, TrackTasteStats>;
+  recentTrackIds: string[];
+  lastSkippedVibe?: string;
+  lastSkippedArtist?: string;
+  consecutiveSkips: number;
+  smartRadioEnabled: boolean;
+  updatedAt: number;
+}

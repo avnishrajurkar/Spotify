@@ -20,7 +20,11 @@ import {
 import { cozyAudioEngine } from './audio/cozyAudioEngine';
 import { AdBlockerPopover } from './components/AdBlockerPopover';
 import { AtmosphereModal } from './components/AtmosphereModal';
-import { CloudCompanion } from './components/CloudCompanion';
+import {
+  CloudCompanion,
+  type CompanionEmotion,
+  type CompanionMoodEvent,
+} from './components/CloudCompanion';
 import { CloudPlayerDock } from './components/CloudPlayerDock';
 import { CloudSkyBackground } from './components/CloudSkyBackground';
 import { MusicFlipCardModal } from './components/MusicFlipCardModal';
@@ -58,8 +62,16 @@ import {
   getAuthStatus,
   importPublicSpotifyLink,
   searchCatalog,
+  searchCatalogTracks,
   toggleSpotifyTrackLike,
 } from './services/nimbusMusicClient';
+import {
+  buildDiscoveryQueries,
+  detectTrackVibe,
+  getTasteSummaryLabel,
+  rankRecommendedTracks,
+  recordListeningSignal,
+} from './utils/tasteAlgorithm';
 import { resolveTimeAroma } from './utils/timeAroma';
 import {
   appendListeningHistory,
@@ -73,6 +85,7 @@ import {
   loadPinnedPlaylistIds,
   loadPreferences,
   loadSavedLinkPlaylists,
+  loadTasteProfile,
   saveAccountProfile,
   saveCustomBackgroundBlob,
   saveCustomPlaylists,
@@ -80,6 +93,7 @@ import {
   savePinnedPlaylistIds,
   savePreferences,
   saveSavedLinkPlaylists,
+  saveTasteProfile,
 } from './storage/nimbusPersistence';
 import type {
   AccountProfile,
@@ -99,6 +113,7 @@ import type {
   SpotifyTrack,
   SpotifyUserFeed,
   ThemeId,
+  UserTasteProfile,
 } from './types/nimbus';
 
 type PlaylistSourceKind =
@@ -186,6 +201,28 @@ export default function App() {
   const [pinnedIds, setPinnedIds] = useState<string[]>(() =>
     loadPinnedPlaylistIds(),
   );
+  const [tasteProfile, setTasteProfile] = useState<UserTasteProfile>(() =>
+    loadTasteProfile(),
+  );
+  const [discoveredPool, setDiscoveredPool] = useState<SpotifyTrack[]>([]);
+  const [loadingRecommendations, setLoadingRecommendations] = useState(false);
+  const [companionMoodEvent, setCompanionMoodEvent] =
+    useState<CompanionMoodEvent | null>(null);
+  const moodSeqRef = useRef(0);
+  const discoveryInFlightRef = useRef(false);
+  const lastDiscoveryAtRef = useRef(0);
+
+  const triggerCloudMood = useCallback(
+    (emotion: Exclude<CompanionEmotion, 'auto'>, note?: string) => {
+      moodSeqRef.current += 1;
+      setCompanionMoodEvent({
+        emotion,
+        seq: moodSeqRef.current,
+        note,
+      });
+    },
+    [],
+  );
 
   // Featured public Spotify playlists
   const [featuredPlaylists, setFeaturedPlaylists] = useState<SpotifyPlaylist[]>(
@@ -266,6 +303,12 @@ export default function App() {
 
   const skipNextRef = useRef<() => void>(() => {});
   const pauseForSleepRef = useRef<() => void>(() => {});
+  const naturalFinishTrackIdRef = useRef<string | null>(null);
+  const latestPlaybackRef = useRef<{
+    track: SpotifyTrack | null;
+    progressMs: number;
+    durationMs: number;
+  }>({ track: null, progressMs: 0, durationMs: 180000 });
 
   const {
     isPlaying,
@@ -287,8 +330,15 @@ export default function App() {
       pauseForSleepRef.current();
       return;
     }
+    naturalFinishTrackIdRef.current = latestPlaybackRef.current.track?.id ?? null;
     skipNextRef.current();
   });
+
+  latestPlaybackRef.current = {
+    track: currentTrack,
+    progressMs,
+    durationMs,
+  };
 
   pauseForSleepRef.current = () => {
     setSleepTimer('off');
@@ -351,6 +401,76 @@ export default function App() {
   useEffect(() => {
     savePreferences(preferences);
   }, [preferences]);
+
+  useEffect(() => {
+    saveTasteProfile(tasteProfile);
+  }, [tasteProfile]);
+
+  const tasteProfileRef = useRef(tasteProfile);
+  tasteProfileRef.current = tasteProfile;
+  const likedTracksRef = useRef(likedTracks);
+  likedTracksRef.current = likedTracks;
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const recommendedTracksRef = useRef<SpotifyTrack[]>([]);
+
+  const refreshSmartRecommendations = useCallback(
+    async (
+      seedTrack?: SpotifyTrack | null,
+      options?: { force?: boolean; manual?: boolean },
+    ) => {
+      if (discoveryInFlightRef.current) return;
+      const now = Date.now();
+      if (!options?.force && now - lastDiscoveryAtRef.current < 12000) return;
+
+      discoveryInFlightRef.current = true;
+      lastDiscoveryAtRef.current = now;
+      setLoadingRecommendations(true);
+
+      try {
+        const queries = buildDiscoveryQueries(
+          tasteProfileRef.current,
+          likedTracksRef.current,
+          historyRef.current,
+          seedTrack,
+        );
+        const batches = await Promise.all(
+          queries.map((q) => searchCatalogTracks(q, 'all').catch(() => [])),
+        );
+        const flat = batches.flat().filter((t) => t && !t.isLocalFallback);
+        if (flat.length > 0) {
+          setDiscoveredPool((prev) => {
+            const byId = new Map<string, SpotifyTrack>();
+            for (const item of flat) {
+              if (!byId.has(item.id)) byId.set(item.id, item);
+            }
+            for (const existing of prev) {
+              if (!byId.has(existing.id)) byId.set(existing.id, existing);
+            }
+            return Array.from(byId.values()).slice(0, 96);
+          });
+        }
+        if (options?.manual) {
+          triggerCloudMood('excited', 'Fresh sky mix discovered for your taste!');
+          showToast('Refreshed personalized taste mix');
+        }
+      } catch {
+        // Silent discovery fallback
+      } finally {
+        discoveryInFlightRef.current = false;
+        setLoadingRecommendations(false);
+      }
+    },
+    [triggerCloudMood, showToast],
+  );
+
+  // Initial smart discovery pass on boot
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void refreshSmartRecommendations(null, { force: true });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [refreshSmartRecommendations]);
 
   useEffect(() => {
     cozyAudioEngine.setAmbienceLevels(
@@ -689,15 +809,72 @@ export default function App() {
 
   const handlePlayTrack = useCallback(
     async (track: SpotifyTrack, newQueue?: SpotifyTrack[]) => {
+      const prev = latestPlaybackRef.current;
+      let shouldRefreshTaste = false;
+      let refreshSeed: SpotifyTrack | null = null;
+
+      if (prev.track && prev.track.id !== track.id) {
+        const prevTrack = prev.track;
+        if (naturalFinishTrackIdRef.current === prevTrack.id) {
+          naturalFinishTrackIdRef.current = null;
+          setTasteProfile((p) => recordListeningSignal(p, prevTrack, 'full_listen', 1));
+          triggerCloudMood('love', `Finished "${prevTrack.name}" ♥ Queuing more like it`);
+          shouldRefreshTaste = true;
+          refreshSeed = prevTrack;
+        } else {
+          const dur = Math.max(prev.durationMs || prevTrack.durationMs || 180000, 10000);
+          const ratio = prev.progressMs / dur;
+          if (prev.progressMs > 2500 && ratio < 0.25 && prev.progressMs < 28000) {
+            setTasteProfile((p) =>
+              recordListeningSignal(p, prevTrack, 'early_skip', ratio),
+            );
+            triggerCloudMood(
+              'skip-shock',
+              'Skipped early! Shifting toward a different vibe!',
+            );
+            shouldRefreshTaste = true;
+          } else if (ratio >= 0.72) {
+            setTasteProfile((p) =>
+              recordListeningSignal(p, prevTrack, 'full_listen', ratio),
+            );
+            triggerCloudMood('love', `Sounds like you loved "${prevTrack.name}" ♥`);
+            shouldRefreshTaste = true;
+            refreshSeed = prevTrack;
+          }
+        }
+      }
+
+      const existingStat = tasteProfileRef.current.trackStats[track.id];
+      const isQuickRepeat = Boolean(
+        existingStat &&
+          existingStat.plays >= 1 &&
+          Date.now() - existingStat.lastPlayedAt < 1000 * 60 * 90,
+      );
+
+      setTasteProfile((p) => recordListeningSignal(p, track, 'play_start'));
+
+      if (isQuickRepeat) {
+        triggerCloudMood(
+          'excited',
+          `Replaying "${track.name}"! Finding more songs like this!`,
+        );
+        shouldRefreshTaste = true;
+        refreshSeed = track;
+      }
+
+      if (shouldRefreshTaste) {
+        void refreshSmartRecommendations(refreshSeed);
+      }
+
       if (newQueue && newQueue.length > 0) {
         setQueue(shuffle ? shuffleTracks(newQueue, track) : newQueue);
       }
       setCurrentTrack(track);
       setHasActiveAd(false);
-      setHistory((prev) => appendListeningHistory(prev, track));
+      setHistory((prevHist) => appendListeningHistory(prevHist, track));
       await startAudioForTrack(track);
     },
-    [shuffle, startAudioForTrack],
+    [shuffle, startAudioForTrack, triggerCloudMood, refreshSmartRecommendations],
   );
 
   const handlePlayPlaylist = useCallback(
@@ -803,18 +980,98 @@ export default function App() {
   const handleSkipNext = useCallback(() => {
     const list = queue.length > 0 ? queue : SKY_STARTER_TRACKS;
     if (repeatMode === 'one' && currentTrack) {
+      if (naturalFinishTrackIdRef.current === currentTrack.id) {
+        naturalFinishTrackIdRef.current = null;
+        setTasteProfile((p) =>
+          recordListeningSignal(p, currentTrack, 'full_listen', 1),
+        );
+      }
+      setTasteProfile((p) => recordListeningSignal(p, currentTrack, 'repeat'));
+      triggerCloudMood('love', `Spinning "${currentTrack.name}" again ♥`);
+      void refreshSmartRecommendations(currentTrack);
       void handlePlayTrack(currentTrack, list);
       return;
     }
+
     const idx = currentTrack
       ? list.findIndex((t) => t.id === currentTrack.id)
       : -1;
+    const prevPlayback = latestPlaybackRef.current;
+    const prevDur = Math.max(
+      prevPlayback.durationMs || prevPlayback.track?.durationMs || 180000,
+      10000,
+    );
+    const ratio = prevPlayback.track ? prevPlayback.progressMs / prevDur : 0;
+    const isEarlySkip = Boolean(
+      prevPlayback.track &&
+        naturalFinishTrackIdRef.current !== prevPlayback.track.id &&
+        prevPlayback.progressMs > 2500 &&
+        ratio < 0.25 &&
+        prevPlayback.progressMs < 28000,
+    );
+
+    const starterIds = new Set(SKY_STARTER_TRACKS.map((t) => t.id));
+    const isStarterQueue =
+      list.length > 0 && list.every((t) => starterIds.has(t.id));
+
+    // When Smart Radio is active and we either reached the end, skipped early, or are still on the default starter set, pick a fresh personalized track
+    if (
+      tasteProfileRef.current.smartRadioEnabled &&
+      (idx >= list.length - 1 || isEarlySkip || isStarterQueue)
+    ) {
+      const recentSet = new Set(tasteProfileRef.current.recentTrackIds.slice(0, 8));
+      const skippedVibe = isEarlySkip && currentTrack ? detectTrackVibe(currentTrack) : null;
+      const skippedArtist =
+        isEarlySkip && currentTrack
+          ? (currentTrack.artists[0] || '').trim().toLowerCase()
+          : null;
+
+      const freshPick = recommendedTracksRef.current.find((cand) => {
+        if (currentTrack && cand.id === currentTrack.id) return false;
+        if (recentSet.has(cand.id)) return false;
+        if (isEarlySkip && skippedVibe && detectTrackVibe(cand) === skippedVibe) {
+          return false;
+        }
+        if (
+          isEarlySkip &&
+          skippedArtist &&
+          (cand.artists[0] || '').trim().toLowerCase() === skippedArtist
+        ) {
+          return false;
+        }
+        return true;
+      }) ??
+        recommendedTracksRef.current.find(
+          (cand) => !currentTrack || cand.id !== currentTrack.id,
+        );
+
+      if (freshPick) {
+        const cleanQueue = list.filter((t) => t.id !== freshPick.id);
+        const insertAt = Math.max(0, Math.min(cleanQueue.length, idx + 1));
+        const nextQueue = [...cleanQueue];
+        nextQueue.splice(insertAt, 0, freshPick);
+        const trimmedQueue = nextQueue.slice(0, 40);
+        if (recommendedTracksRef.current.length <= 4) {
+          void refreshSmartRecommendations(isEarlySkip ? null : freshPick);
+        }
+        void handlePlayTrack(freshPick, trimmedQueue);
+        return;
+      }
+    }
+
     if (idx === list.length - 1 && repeatMode === 'off') {
       return;
     }
     const nextTrack = list[(idx + 1) % list.length];
     void handlePlayTrack(nextTrack, list);
-  }, [queue, repeatMode, currentTrack, handlePlayTrack]);
+  }, [
+    queue,
+    repeatMode,
+    currentTrack,
+    handlePlayTrack,
+    triggerCloudMood,
+    refreshSmartRecommendations,
+  ]);
 
   const handleSkipPrev = useCallback(() => {
     const list = queue.length > 0 ? queue : SKY_STARTER_TRACKS;
@@ -922,12 +1179,46 @@ export default function App() {
         return saveLikedTracks(next);
       });
 
+      setTasteProfile((p) =>
+        recordListeningSignal(p, track, nextLikedState ? 'like' : 'unlike'),
+      );
+      if (nextLikedState) {
+        triggerCloudMood('love', `Saved "${track.name}" ♥ Finding similar tracks!`);
+        void refreshSmartRecommendations(track);
+      }
+
       if (profile.connected && /^[A-Za-z0-9]{10,40}$/.test(track.id)) {
         void toggleSpotifyTrackLike(track.id, nextLikedState);
       }
     },
-    [likedTracks, profile.connected, showToast],
+    [
+      likedTracks,
+      profile.connected,
+      showToast,
+      triggerCloudMood,
+      refreshSmartRecommendations,
+    ],
   );
+
+  const handleToggleSmartRadio = useCallback(() => {
+    setTasteProfile((prev) => {
+      const nextEnabled = !prev.smartRadioEnabled;
+      showToast(
+        nextEnabled
+          ? 'Auto Radio enabled — adapting picks to your listening taste'
+          : 'Auto Radio off — playing exact queue order',
+      );
+      if (nextEnabled) {
+        triggerCloudMood('excited', 'Auto Radio on! Curating fresh vibes for you!');
+        void refreshSmartRecommendations(currentTrack);
+      }
+      return {
+        ...prev,
+        smartRadioEnabled: nextEnabled,
+        updatedAt: Date.now(),
+      };
+    });
+  }, [showToast, triggerCloudMood, refreshSmartRecommendations, currentTrack]);
 
   const handleToggleAmbientLayer = useCallback(
     (layer: 'rain' | 'vinyl' | 'hearth' | 'clear') => {
@@ -1311,6 +1602,43 @@ export default function App() {
   );
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+
+  const recommendedTracks = useMemo(() => {
+    const candidatePool: SpotifyTrack[] = [
+      ...discoveredPool,
+      ...featuredPlaylists.flatMap((pl) => pl.tracks ?? []),
+      ...(spotifyFeed?.topTracks ?? []),
+      ...(spotifyFeed?.recentTracks ?? []),
+      ...likedTracks,
+      ...history.map((h) => h.track),
+      ...SKY_STARTER_TRACKS,
+    ];
+    return rankRecommendedTracks(
+      candidatePool,
+      tasteProfile,
+      likedIds,
+      currentTrack?.id,
+      currentTrack,
+      12,
+    );
+  }, [
+    discoveredPool,
+    featuredPlaylists,
+    spotifyFeed?.topTracks,
+    spotifyFeed?.recentTracks,
+    likedTracks,
+    history,
+    tasteProfile,
+    likedIds,
+    currentTrack,
+  ]);
+
+  recommendedTracksRef.current = recommendedTracks;
+
+  const tasteSummary = useMemo(
+    () => getTasteSummaryLabel(tasteProfile),
+    [tasteProfile],
+  );
 
   const playbackSourceLabel = useMemo(() => {
     const providerLabel =
@@ -1956,6 +2284,17 @@ export default function App() {
                     ambient={preferences.ambient}
                     activeAroma={activeTimeAroma}
                     onToggleAmbientLayer={handleToggleAmbientLayer}
+                    recommendedTracks={recommendedTracks}
+                    loadingRecommendations={loadingRecommendations}
+                    tasteSummary={tasteSummary}
+                    smartRadioEnabled={tasteProfile.smartRadioEnabled}
+                    onToggleSmartRadio={handleToggleSmartRadio}
+                    onRefreshRecommendations={() =>
+                      void refreshSmartRecommendations(currentTrack, {
+                        force: true,
+                        manual: true,
+                      })
+                    }
                   />
                 )}
 
@@ -2164,6 +2503,8 @@ export default function App() {
                     queue={queue}
                     shuffle={shuffle}
                     repeatMode={repeatMode}
+                    smartRadioEnabled={tasteProfile.smartRadioEnabled}
+                    onToggleSmartRadio={handleToggleSmartRadio}
                     onTogglePlay={() => void togglePlay()}
                     onToggleShuffle={handleToggleShuffle}
                     onCycleRepeat={handleCycleRepeat}
@@ -2327,6 +2668,8 @@ export default function App() {
           sourceMode={sourceMode}
           hasActiveAd={hasActiveAd}
           playbackRate={playbackRate}
+          moodEvent={companionMoodEvent}
+          activeAroma={activeTimeAroma}
         />
       </div>
     </MotionConfig>

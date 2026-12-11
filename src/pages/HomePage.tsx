@@ -1,6 +1,16 @@
 import React from 'react';
 import { motion } from 'motion/react';
-import { Cloud, CloudRain, Disc3, Flame, Play, Sparkles, UserCheck } from 'lucide-react';
+import {
+  Cloud,
+  CloudRain,
+  Disc3,
+  Flame,
+  Play,
+  Radio,
+  RefreshCw,
+  Sparkles,
+  UserCheck,
+} from 'lucide-react';
 import type {
   AmbientConfig,
   CustomPlaylist,
@@ -64,6 +74,12 @@ interface HomePageProps {
   ambient?: AmbientConfig;
   activeAroma?: TimeAromaId;
   onToggleAmbientLayer?: (layer: 'rain' | 'vinyl' | 'hearth' | 'clear') => void;
+  recommendedTracks?: SpotifyTrack[];
+  loadingRecommendations?: boolean;
+  tasteSummary?: string;
+  smartRadioEnabled?: boolean;
+  onToggleSmartRadio?: () => void;
+  onRefreshRecommendations?: () => void;
 }
 
 function getTimeGreeting(): string {
@@ -105,6 +121,12 @@ export const HomePage: React.FC<HomePageProps> = ({
   ambient,
   activeAroma = 'afternoon',
   onToggleAmbientLayer,
+  recommendedTracks = [],
+  loadingRecommendations = false,
+  tasteSummary,
+  smartRadioEnabled = true,
+  onToggleSmartRadio,
+  onRefreshRecommendations,
 }) => {
   const aromaProfile = TIME_AROMA_PROFILES[activeAroma];
   const jumpBackTracks =
@@ -423,21 +445,53 @@ export const HomePage: React.FC<HomePageProps> = ({
         </section>
       )}
 
-      {/* Recently Played or Starter Sky Tracks */}
+      {/* Smart Taste Predictions (Adapts from Full Listens, Repeats, Favorites & Early Skips) */}
       <section>
-        <div className="flex items-center justify-between mb-3.5 px-1">
-          <h2 className="font-display text-xl font-semibold text-[#0F2942]">
-            {recentHistory.length > 0 || spotifyRecentTracks.length > 0
-              ? 'Jump Back In'
-              : 'Ambient Sky Tracks'}
-          </h2>
-          <span className="text-xs text-[#2A4C6E]">
-            Click any song to stream full length
-          </span>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3.5 px-1">
+          <div>
+            <h2 className="font-display text-xl font-semibold text-[#0F2942] flex items-center gap-2">
+              <Sparkles className="w-4.5 h-4.5 text-[#2C92D5]" />
+              <span>Picked For Your Taste</span>
+            </h2>
+            {tasteSummary && (
+              <p className="text-xs text-[#2A4C6E] mt-0.5">{tasteSummary}</p>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {onToggleSmartRadio && (
+              <CloudButton
+                size="sm"
+                variant={smartRadioEnabled ? 'primary' : 'soft'}
+                onClick={onToggleSmartRadio}
+                title="Automatically queue fresh related songs & adapt away from early skips"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>Auto Radio: {smartRadioEnabled ? 'On' : 'Off'}</span>
+              </CloudButton>
+            )}
+            {onRefreshRecommendations && (
+              <CloudButton
+                size="sm"
+                variant="soft"
+                onClick={onRefreshRecommendations}
+                disabled={loadingRecommendations}
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    loadingRecommendations ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>{loadingRecommendations ? 'Finding...' : 'Fresh Mix'}</span>
+              </CloudButton>
+            )}
+          </div>
         </div>
 
         <TrackListTable
-          tracks={jumpBackTracks}
+          tracks={
+            recommendedTracks.length > 0 ? recommendedTracks : jumpBackTracks
+          }
           currentTrackId={currentTrackId}
           isPlaying={isPlaying}
           likedIds={likedIds}
@@ -454,6 +508,38 @@ export const HomePage: React.FC<HomePageProps> = ({
           onSelectArtist={onOpenArtist}
         />
       </section>
+
+      {/* Recently Played History */}
+      {(recentHistory.length > 0 || spotifyRecentTracks.length > 0) && (
+        <section>
+          <div className="flex items-center justify-between mb-3.5 px-1">
+            <h2 className="font-display text-xl font-semibold text-[#0F2942]">
+              Jump Back In
+            </h2>
+            <span className="text-xs text-[#2A4C6E]">
+              Recently played tracks
+            </span>
+          </div>
+
+          <TrackListTable
+            tracks={jumpBackTracks}
+            currentTrackId={currentTrackId}
+            isPlaying={isPlaying}
+            likedIds={likedIds}
+            customPlaylists={customPlaylists}
+            emptyText="No recent tracks yet."
+            onPlayTrack={onPlayTrack}
+            onTogglePlay={onTogglePlay}
+            onToggleLike={onToggleLike}
+            onAddToQueue={onAddToQueue}
+            onPlayNext={onPlayNext}
+            onOpenLyricsForTrack={onOpenLyricsForTrack}
+            onAddToPlaylist={onAddToPlaylist}
+            onCreatePlaylistWithTrack={onCreatePlaylistWithTrack}
+            onSelectArtist={onOpenArtist}
+          />
+        </section>
+      )}
     </div>
   );
 };

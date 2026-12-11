@@ -6,6 +6,7 @@ import {
   Music,
   Pause,
   Play,
+  Radio,
   Repeat,
   Repeat1,
   Shuffle,
@@ -34,6 +35,8 @@ interface LyricsQueuePageProps {
   queue: SpotifyTrack[];
   shuffle: boolean;
   repeatMode: RepeatMode;
+  smartRadioEnabled?: boolean;
+  onToggleSmartRadio?: () => void;
   onTogglePlay: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
@@ -69,6 +72,8 @@ export const LyricsQueuePage: React.FC<LyricsQueuePageProps> = ({
   queue,
   shuffle,
   repeatMode,
+  smartRadioEnabled = true,
+  onToggleSmartRadio,
   onTogglePlay,
   onToggleShuffle,
   onCycleRepeat,
@@ -230,6 +235,17 @@ export const LyricsQueuePage: React.FC<LyricsQueuePageProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5">
+            {onToggleSmartRadio && (
+              <CloudButton
+                shape="orb"
+                size="sm"
+                variant={smartRadioEnabled ? 'primary' : 'soft'}
+                title={`Auto Smart Radio: ${smartRadioEnabled ? 'On' : 'Off'}`}
+                onClick={onToggleSmartRadio}
+              >
+                <Radio className="w-3.5 h-3.5" />
+              </CloudButton>
+            )}
             <CloudButton
               shape="orb"
               size="sm"

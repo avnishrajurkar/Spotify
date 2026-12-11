@@ -6,7 +6,9 @@ import type {
   NimbusPreferences,
   SavedLinkPlaylist,
   SpotifyTrack,
+  UserTasteProfile,
 } from '../types/nimbus';
+import { createDefaultTasteProfile } from '../utils/tasteAlgorithm';
 
 export const PREFERENCES_STORAGE_KEY = 'cozyspin_preferences_v2';
 export const ACCOUNT_PROFILE_STORAGE_KEY = 'cozyspin_account_profile_v1';
@@ -15,6 +17,7 @@ export const SAVED_LINK_PLAYLISTS_STORAGE_KEY = 'cozyspin_saved_link_playlists_v
 export const LIKED_TRACKS_STORAGE_KEY = 'cozyspin_liked_tracks_v1';
 export const CUSTOM_PLAYLISTS_STORAGE_KEY = 'cozyspin_custom_playlists_v1';
 export const PINNED_PLAYLISTS_STORAGE_KEY = 'cozyspin_pinned_playlists_v1';
+export const TASTE_PROFILE_STORAGE_KEY = 'nimbus_taste_profile_v1';
 
 const HISTORY_CAP = 200;
 const SAVED_LINKS_CAP = 20;
@@ -163,6 +166,27 @@ export function savePinnedPlaylistIds(ids: string[]): string[] {
   const unique = Array.from(new Set(ids)).slice(0, PINNED_PLAYLISTS_CAP);
   safeWriteJson(PINNED_PLAYLISTS_STORAGE_KEY, unique);
   return unique;
+}
+
+export function loadTasteProfile(): UserTasteProfile {
+  const defaults = createDefaultTasteProfile();
+  const stored = safeReadJson<Partial<UserTasteProfile>>(TASTE_PROFILE_STORAGE_KEY, {});
+  return {
+    ...defaults,
+    ...stored,
+    artistWeights: stored.artistWeights ?? {},
+    vibeWeights: stored.vibeWeights ?? {},
+    keywordWeights: stored.keywordWeights ?? {},
+    trackStats: stored.trackStats ?? {},
+    recentTrackIds: Array.isArray(stored.recentTrackIds)
+      ? stored.recentTrackIds.slice(0, 36)
+      : [],
+  };
+}
+
+export function saveTasteProfile(profile: UserTasteProfile): UserTasteProfile {
+  safeWriteJson(TASTE_PROFILE_STORAGE_KEY, profile);
+  return profile;
 }
 
 export interface StoredCustomBackground {
